@@ -1481,11 +1481,13 @@ def batched_detector_worker(
         detections_list = detector.predict_batch(frames)   # list[sv.Detections]
 
         # ── Route results back to each camera's det_queue ─────────────────
+        logger.debug(f"Batch inference: {len(detections_list)} results from {len(frames)} frames")
         for cam_id, det, frame in zip(cam_order, detections_list, frames):
             idx = pending[cam_id]
             xyxy       = det.xyxy        if len(det) > 0 else None
             confidence = det.confidence  if len(det) > 0 else None
             class_id   = det.class_id   if len(det) > 0 else None
+            logger.debug(f"  cam={cam_id} idx={idx} detections={len(det) if det else 0}")
             try:
                 # idx is always a real int here — batched detector only
                 # receives real frames from frame_ready_queue
@@ -1498,4 +1500,4 @@ def batched_detector_worker(
                 free_slots_queues[cam_id].put_nowait(idx)
 
     for shm in shm_blocks.values():
-        shm.close() 
+        shm.close()

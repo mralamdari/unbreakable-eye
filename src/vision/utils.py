@@ -445,7 +445,6 @@ def preprocess_crop(
     crop    = frame[y1:crop_y2, x1:x2]
 
     flag = (bbox_w < _MIN_BBOX_DIM) or (bbox_h < _MIN_BBOX_DIM) or (crop.size == 0)
-
     if flag:
         logger.debug(
             f"Re-ID crop skipped | bbox=({x1},{y1},{x2},{y2}) "
@@ -468,3 +467,6 @@ def preprocess_crop(
             "Re-ID crop preprocessing failed",
             context={"bbox": bbox, "crop_shape": crop.shape, "error": str(e)},
         ) from e
+
+
+

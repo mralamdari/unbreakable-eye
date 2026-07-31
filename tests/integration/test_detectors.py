@@ -81,10 +81,9 @@ model = YOLOXDetector(model_path=model_local_path,
 # model = HFTransformerDetector(
 #     model_path=model_local_path,
 #     conf_thresh=conf,
-#     # model_name='rfdetr',
-#     model_name='dfine',
-#     # input_dim=(640,640),
-#     input_dim=(540,540),
+#     model_name=arch,
+#     input_dim=(640,640),
+#     # input_dim=(540,540),
 #     )
 
 # model =  OpenVinoDetector(
@@ -97,7 +96,6 @@ model = YOLOXDetector(model_path=model_local_path,
 #         conf_thresh=conf, 
 #         device=device
 #     )
-
 # model = UltralyticsONNXDetector(
 #         model_path=model_local_path, 
 #         conf_thresh=conf,
@@ -139,3 +137,66 @@ print(f"\nSaved result → data/output_4.png")
 # This is increasingly standard for professional CV and analytics products — it solves the dependency problem completely.
 # Your GPU/CPU variants are just different image tags: `your-product:latest-cpu`, `your-product:latest-cuda12`.
 # This is actually what most serious B2B computer vision products do.
+
+
+
+
+
+
+
+
+
+
+
+
+# MODEL_ID=rfdetr_small-ONNX
+# MODEL_ARCH=onnx-community
+
+# MODEL_ID='openvino/person-detection-retail-0013.xml'
+
+# MODEL_ID='onnx-community/dfine_x_obj365-ONNX'
+# MODEL_ID='onnx-community/dfine_n_coco-ONNX'
+# MODEL_ID='onnx-community/dfine_s_coco-ONNX'
+# MODEL_ID='onnx-community/dfine_x_coco-ONNX'
+# MODEL_ID='onnx-community/dfine_l_coco-ONNX'
+# MODEL_ID='onnx-community/dfine_m_coco-ONNX'
+# MODEL_ID='onnx-community/dfine_s_obj365-ONNX'
+# MODEL_ID='onnx-community/dfine_m_obj365-ONNX'
+# MODEL_ID='onnx-community/dfine_l_obj365-ONNX'
+# MODEL_ID='onnx-community/dfine_s_obj2coco-ONNX'
+# MODEL_ID='onnx-community/dfine_m_obj2coco-ONNX'
+# MODEL_ID='onnx-community/dfine_l_obj2coco-ONNX'
+# MODEL_ID='onnx-community/dfine_x_obj2coco-ONNX'
+# MODEL_ID="onnx-community/rtdetr_r50vd"
+# MODEL_ID="onnx-community/rtdetr_r18vd"
+# MODEL_ID="onnx-community/rtdetr_r50vd_coco_o365"
+# MODEL_ID="onnx-community/rtdetr_r18vd_coco_o365"
+# MODEL_ID="onnx-community/rtdetr_r101vd"
+# MODEL_ID="onnx-community/rtdetr_r34vd"
+# MODEL_ID="onnx-community/rtdetr_r101vd_coco_o365"
+# MODEL_ID="onnx-community/rtdetr_v2_r18vd-ONNX"
+# MODEL_ID="onnx-community/rtdetr_v2_r34vd-ONNX"
+# MODEL_ID="onnx-community/rtdetr_v2_r50vd-ONNX"
+# MODEL_ID="onnx-community/rtdetr_v2_r101vd-ONNX"
+
+
+# MODEL_ID='yolox/yolox_nano.onnx'
+# MODEL_ID='yolox/yolox_s.onnx'
+# MODEL_ID='yolox/yolox_tiny.onnx'
+# MODEL_ID='yolox/yolox_m.onnx'
+
+# MODEL_ID='ultralytics/yolov8n.onnx'
+# MODEL_ID='ultralytics/yolov8n.pt'
+# MODEL_ID='ultralytics/yolo11n.onnx'
+# MODEL_ID='ultralytics/yolo11n.pt'
+
+
+
+# MODEL_ID=yolo11s.onnx
+# MODEL_ID=yolo11s-pose.onnx
+# MODEL_ID=yolo12l.onnx
+# MODEL_ID=yolo12m.onnx
+# MODEL_ID=yolo11m-pose.onnx
+# MODEL_ID=yolo12s.onnx
+# MODEL_ID=yolo11n-pose.onnx
+# MODEL_ARCH=yolo_onnx

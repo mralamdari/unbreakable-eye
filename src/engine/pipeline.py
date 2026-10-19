@@ -82,7 +82,8 @@ def normal_detections_subset(dets: sv.Detections, idxs: list[int]) -> sv.Detecti
 # ─────────────────────────────────────────────────────────────────────────────
 def _dump_crops(cam_id, frame, crop_meta_list, dump_dir,
                 track_to_customer, frame_num, every_n, max_per_track,
-                counts, identity_changed=None, track_dist=None):
+                counts, identity_changed=None, track_dist=None
+):
     """
     Save person crops for debugging.
 
@@ -225,6 +226,78 @@ def shared_embedder_worker(
 
 #######################$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$
 SHOW_DEBUG_INFO = settings.SHOW_DEBUG_OVERLAY
+
+# ── Track lifecycle helpers (used by process_frame) ──────────────────────────
+HANDOFF_WINDOW = 3.0    # seconds - a bend or brief occlusion
+HANDOFF_RADIUS = 120.0  # px (inference resolution) - new track must appear near the dead one
+
+
+def _release_dead_trackers(active_tids, track_to_customer, last_pos, track_dist,
+                           dead_registry, now_ts):
+    """
+    Single pass over every tracker id we still hold state for. For each tracker
+    that is no longer active: read its last position FIRST, record it in
+    dead_registry (only if it had a customer), then drop ALL its state.
+    Finally expire registry entries older than HANDOFF_WINDOW.
+
+    Releasing track_to_customer matters: otherwise a dead tracker's customer
+    stays "owned" forever and fast_match excludes it for every new tracker.
+    Order matters too: the position must be read before it is popped.
+    """
+    held = {int(t) for t in track_to_customer} | set(track_dist) | set(last_pos)
+    for tid in held - active_tids:
+        cid = track_to_customer.pop(tid, None)
+        pos = last_pos.pop(tid, None)
+        track_dist.pop(tid, None)
+        if cid is not None and pos is not None:
+            dead_registry[tid] = (cid, pos[0], pos[1], now_ts)
+    for dtid in [k for k, v in dead_registry.items() if now_ts - v[3] > HANDOFF_WINDOW]:
+        del dead_registry[dtid]
+
+
+def _inherit_from_dead(tracker_ids, track_to_customer, last_pos, dead_registry, now_ts):
+    """
+    Unbound trackers that appear near a recently dead one claim its customer.
+    Picks the CLOSEST dead tracker within HANDOFF_RADIUS (not just the first
+    one found) and each dead entry can be claimed only once.
+    Returns the set of tracker ids that inherited an identity.
+    """
+    inherited = set()
+    if not dead_registry:
+        return inherited
+    for tracker_id in tracker_ids:
+        if tracker_id is None or int(tracker_id) in track_to_customer:
+            continue
+        pos = last_pos.get(int(tracker_id))
+        if pos is None:
+            continue
+        best_dtid, best_dist = None, HANDOFF_RADIUS
+        for dtid, (_, dx, dy, _) in dead_registry.items():
+            d = ((pos[0] - dx) ** 2 + (pos[1] - dy) ** 2) ** 0.5
+            if d <= best_dist:
+                best_dtid, best_dist = dtid, d
+        if best_dtid is not None:
+            dcid, _, _, dtime = dead_registry.pop(best_dtid)
+            track_to_customer[tracker_id] = dcid
+            inherited.add(int(tracker_id))
+            logger.info(
+                f"Track handoff: tracker {int(tracker_id)} inherited "
+                f"customer #{dcid} from dead tracker {best_dtid} "
+                f"(dist={best_dist:.0f}px, {now_ts - dtime:.1f}s ago)")
+    return inherited
+
+def _lifecycle_state():
+    """
+    Per-process tracker state, kept as attributes of process_frame (as before).
+    Creates AND attaches the dicts on first use, so every caller always gets
+    the same objects (a bare getattr(..., {}) default would be thrown away).
+    """
+    for name in ("_last_known_pos", "_track_dist", "_dead_registry"):
+        if not hasattr(process_frame, name):
+            setattr(process_frame, name, {})
+    return (process_frame._last_known_pos,
+            process_frame._track_dist,
+            process_frame._dead_registry)
 
 
 def pin_process(cores):
@@ -552,6 +625,12 @@ def process_frame(
     # ── 0. Guard — nobody in frame ──
     if detections is None or len(detections) == 0:
         fps_monitor.tick()
+        # Nobody in frame: every tracker we knew is gone. Release them now so
+        # the death time is real (not "whenever someone next appears") and no
+        # customer stays owned by a ghost tracker.
+        _lk0, _td0, _dr0 = _lifecycle_state()
+        _release_dead_trackers(set(), track_to_customer, _lk0, _td0, _dr0, time.time())
+
         if SHOW_DEBUG_INFO:
             annotated = draw_debug_hud(
                 render_base.copy(), cam_id, fps_monitor.fps,
@@ -639,7 +718,7 @@ def process_frame(
 
     # Heatmap: add positions scaled to display resolution
     # Analytics: emit detection events (throttled to ~1/sec per track)
-    _lk = getattr(process_frame, "_last_known_pos", {})
+    _lk = _lifecycle_state()[0]
     _last_det_event = getattr(process_frame, "_last_det_event", {})
     scale_x, scale_y, offset_x, offset_y = scale
     now = time.time()
@@ -698,8 +777,25 @@ def process_frame(
                     crop_box, center_point, bbox_w, bbox_h,
                     int(tracker_id), det_conf))  
                    
-    process_frame._last_known_pos = _lk
     process_frame._last_det_event = _last_det_event
+
+    # ── 3b. Track lifecycle + handoff (BoT-SORT style re-activation) ──────────
+    # Runs BEFORE Re-ID (step 4) on purpose: if Re-ID ran first, a brand-new
+    # tracker would be bound by match_or_register before it could inherit the
+    # identity of the tracker that just died at the same spot, and the dead
+    # tracker's customer would still count as "owned" during matching.
+    _active_tids = {int(tid) for tid in detections.tracker_id if tid is not None}
+    _lk, _td, _dead_registry = _lifecycle_state()
+    now_ts = time.time()
+    _release_dead_trackers(_active_tids, track_to_customer, _lk, _td, _dead_registry, now_ts)
+    _inherited = _inherit_from_dead(
+        detections.tracker_id, track_to_customer, _lk, _dead_registry, now_ts)
+    if _inherited:
+        # (crop-dump bookkeeping, as before)
+        _changed = getattr(process_frame, "_identity_changed", set())
+        _changed |= _inherited
+        process_frame._identity_changed = _changed
+
     # ── 4. Embedding & Re-ID ──
     # Build as a dict: tracker_id -> label string
     # This avoids any index mismatch — we join to detections later by tracker_id
@@ -1066,76 +1162,6 @@ def process_frame(
     if blur_annotator is not None and settings.PRIVACY_BLUR and len(display_detections) > 0:
         annotated = blur_annotator.annotate(scene=annotated, detections=display_detections)
 
-
-    _active_tids = {int(tid) for tid in detections.tracker_id if tid is not None}
-
-    # ── Track handoff (BoT-SORT style re-activation) ──────────────────────────
-    # When a tracker dies (person bent over, brief occlusion, detector miss),
-    # remember its customer + position + death time. When a NEW unbound
-    # tracker appears at the same spot shortly after, inherit the customer
-    # identity instead of re-running Re-ID from scratch against a gallery
-    # that likely has no bent-pose embedding.
-    #
-    # Registry: { dead_tracker_id: (customer_id, cx, cy, death_time) }
-    _dead_registry = getattr(process_frame, "_dead_registry", {})
-
-    # 1. Record deaths: trackers that had a customer but are gone this frame.
-    # CRITICAL: also remove them from track_to_customer — otherwise their
-    # customer stays "owned" forever and fast_match excludes every existing
-    # customer from new trackers (dist=inf for all → new ID every time).
-    for tid, cid in list(track_to_customer.items()):
-        if int(tid) not in _active_tids:
-            _last_pos = getattr(process_frame, "_last_known_pos", {}).get(int(tid))
-            if _last_pos is not None:
-                _dead_registry[int(tid)] = (cid, _last_pos[0], _last_pos[1], now_ts)
-            del track_to_customer[tid]   # release ownership
-    process_frame._dead_registry = _dead_registry
-
-    
-    # Prune _track_dist: drop entries for trackers no longer in this frame
-    _td = getattr(process_frame, "_track_dist", {})
-    for stale_tid in [k for k in _td if k not in _active_tids]:
-        del _td[stale_tid]
-    # Prune stale last-known positions (keep one extra frame for handoff lookup)
-    _lk = getattr(process_frame, "_last_known_pos", {})
-    for stale_tid in [k for k in _lk if k not in _active_tids]:
-        del _lk[stale_tid]
-
-    # 2. Expire stale entries (older than HANDOFF_WINDOW seconds)
-    HANDOFF_WINDOW = 3.0   # seconds — a bend or brief occlusion
-    HANDOFF_RADIUS = 120.0 # px — new track must appear near the dead one
-    _dead_registry = {
-        k: v for k, v in _dead_registry.items()
-        if now_ts - v[3] <= HANDOFF_WINDOW
-    }
-
-    # 3. Inherit: unbound trackers appearing near a recent death claim the ID
-    if _dead_registry:
-        _last_known = getattr(process_frame, "_last_known_pos", {})
-        for det in detections:
-            _, _, _, _, tracker_id, _ = det
-            if tracker_id is None or int(tracker_id) in track_to_customer:
-                continue
-            _pos = _last_known.get(int(tracker_id))
-            if _pos is None:
-                continue
-            for _dtid, (_dcid, _dx, _dy, _dtime) in list(_dead_registry.items()):
-                _dist = ((_pos[0] - _dx) ** 2 + (_pos[1] - _dy) ** 2) ** 0.5
-                if _dist <= HANDOFF_RADIUS:
-                    track_to_customer[tracker_id] = _dcid
-                    logger.info(
-                        f"Track handoff: tracker {int(tracker_id)} inherited "
-                        f"customer #{_dcid} from dead tracker {_dtid} "
-                        f"(dist={_dist:.0f}px, {now_ts - _dtime:.1f}s ago)")
-                    # Record identity change for crop dump
-                    _changed = getattr(process_frame, "_identity_changed", set())
-                    _changed.add(int(tracker_id))
-                    process_frame._identity_changed = _changed
-                    del _dead_registry[_dtid]
-                    break
-        process_frame._dead_registry = _dead_registry
-    process_frame._dead_registry = _dead_registry
-    process_frame._last_known_pos = _lk
 
     return annotated
 

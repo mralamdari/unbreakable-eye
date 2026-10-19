@@ -1,24 +1,32 @@
-# infra/docker/Dockerfile.gpu
-# GPU-enabled image using NVIDIA CUDA base.
-# Uses onnxruntime-gpu instead of onnxruntime.
-
 FROM nvidia/cuda:12.8.0-cudnn-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
+ENV PIP_INDEX_URL=https://mirror-pypi.runflare.com/simple
+ENV HF_ENDPOINT=https://hf-mirror.com
+
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# 1. Replace standard Ubuntu archive sources with Iranian Ubuntu mirrors (e.g., ir.archive.ubuntu.com or Ubuntu Arvancloud)
+RUN sed -i 's/archive.ubuntu.com/ir.archive.ubuntu.com/g' /etc/apt/sources.list \
+    && sed -i 's/security.ubuntu.com/ir.archive.ubuntu.com/g' /etc/apt/sources.list \
+    && rm -f /etc/apt/sources.list.d/cuda*.list /etc/apt/sources.list.d/nvidia-ml.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
     python3.10 python3.10-dev python3-pip \
-    libglib2.0-0 libgl1-mesa-glx \
+    libglib2.0-0 libgl1 libxcb1 libxext6 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install CPU requirements first, then override onnxruntime with GPU version
-COPY requirements.txt requirements-gpu.txt ./
-RUN pip install --no-cache-dir -r requirements.txt \
- && pip install --no-cache-dir -r requirements-gpu.txt \
- && pip uninstall -y onnxruntime || true
+RUN useradd -m appuser
 
-COPY src/ ./src/
-COPY scripts/ ./scripts/
+COPY requirements.txt requirements-gpu.txt ./
+
+# 2. Fixed pip execution: removed --no-index so pip can fetch from the PIP_INDEX_URL mirror
+RUN pip install --no-cache-dir -r requirements.txt \
+ && pip uninstall -y onnxruntime \
+ && pip install --no-cache-dir -r requirements-gpu.txt
+
+COPY --chown=appuser src/ ./src/
+COPY --chown=appuser scripts/ ./scripts/
+
+USER appuser
 
 CMD ["uvicorn", "src.web.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

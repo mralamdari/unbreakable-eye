@@ -34,7 +34,7 @@ os.environ.setdefault("KMP_BLOCKTIME", "0")
 # ── Re-ID normalization constants (kept here until reid_preprocessing.py exists)
 _REID_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 _REID_STD  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-_MIN_BBOX_DIM = 20
+_MIN_BBOX_DIM = 64
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -75,9 +75,6 @@ def create_session(model_path: str, num_threads: int = 2) -> ort.InferenceSessio
         available = ort.get_available_providers()
         providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider")
                      if p in available]
-        if not providers:
-            providers = ["CPUExecutionProvider"]
-
         session = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
         logger.info(f"ONNX session created | model={model_path} | providers={providers}")
         return session
@@ -425,7 +422,7 @@ def preprocess_crop(
                           1.0 = full body, 0.5 = upper half only.
 
     Returns:
-        input_tensor:  (3, H, W) float32 ImageNet-normalized — feed to OSNet.
+        input_tensor:  (3, H, W) float32 ImageNet-normalized RGB — feed to OSNet.
         crop_box:      (x1, y1, x2, y2) ints — the exact region cropped.
         center_point:  (cx, cy) of the original bbox.
         bbox_w:        Width of the original bbox.
@@ -456,9 +453,38 @@ def preprocess_crop(
         return placeholder, (x1, y1, x2, y2), center_point, bbox_w, bbox_h, flag
 
     try:
-        resized    = cv2.resize(crop, (model_input_size[1], model_input_size[0]),
-                                interpolation=cv2.INTER_AREA)
-        normalized = (resized.astype(np.float32) / 255.0 - _REID_MEAN) / _REID_STD
+        # Aspect-ratio-preserving resize + padding.
+        # Direct cv2.resize stretches the crop to 256x128, distorting a
+        # tall/thin person into a short/wide one (or vice versa). Instead,
+        # resize to fit inside the target rectangle while keeping the
+        # original aspect ratio, then pad with zeros (black) to fill.
+        target_h, target_w = model_input_size
+        target_ratio = target_w / target_h   # e.g. 128/256 = 0.5
+        crop_h, crop_w = crop.shape[:2]
+        crop_ratio = crop_w / crop_h
+
+        if crop_ratio > target_ratio:
+            # Crop is wider than target — fit to width, pad height
+            new_w = target_w
+            new_h = int(target_w / crop_ratio)
+        else:
+            # Crop is taller than target — fit to height, pad width
+            new_h = target_h
+            new_w = int(target_h * crop_ratio)
+
+        resized = cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+        # Pad to target size (center the person)
+        canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+        y_off = (target_h - new_h) // 2
+        x_off = (target_w - new_w) // 2
+        canvas[y_off:y_off + new_h, x_off:x_off + new_w] = resized
+
+        # OpenCV reads BGR; TorchReID OSNet was trained on RGB.
+        # Without this flip the color channels are swapped and every
+        # embedding is silently wrong → Re-ID cannot match.
+        rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
+        normalized = (rgb.astype(np.float32) / 255.0 - _REID_MEAN) / _REID_STD
         tensor     = np.ascontiguousarray(normalized.transpose(2, 0, 1))
         return tensor, (x1, y1, x2, y2), center_point, bbox_w, bbox_h, flag
 

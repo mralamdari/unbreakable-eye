@@ -49,8 +49,8 @@ def start_telegram_bot(ctx, alert_queue):
     return p
 
 
-def send_to_telegram(message, photo_url=None, buttons=None):
-    """Send a message to Telegram via Cloudflare Worker."""
+def send_to_telegram(message, photo_url=None, buttons=None, retries: int = 3):
+    """Send a message to Telegram via Cloudflare Worker (with retry/backoff)."""
     if not telegram_config.worker_url:
         logger.warning("No worker URL configured, cannot send to Telegram")
         return False
@@ -66,25 +66,29 @@ def send_to_telegram(message, photo_url=None, buttons=None):
     if buttons:
         payload["buttons"] = buttons
 
-    try:
-        resp = requests.post(
-            telegram_config.worker_url,
-            json=payload,
-            timeout=10,
-        )
-        if resp.status_code == 200:
-            result = resp.json()
-            if result.get("ok"):
-                return True
+    import time as _time
+
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.post(
+                telegram_config.worker_url,
+                json=payload,
+                timeout=10,
+            )
+            if resp.status_code == 200:
+                result = resp.json()
+                if result.get("ok"):
+                    return True
+                else:
+                    logger.error(f"Telegram API error: {result}")
+                    return False
             else:
-                logger.error(f"Telegram API error: {result}")
-                return False
-        else:
-            logger.error(f"Worker returned {resp.status_code}: {resp.text}")
-            return False
-    except Exception as e:
-        logger.error(f"Failed to send to Telegram: {e}")
-        return False
+                logger.error(f"Worker returned {resp.status_code}: {resp.text}")
+        except Exception as e:
+            logger.error(f"Failed to send to Telegram (attempt {attempt}/{retries}): {e}")
+        if attempt < retries:
+            _time.sleep(min(2 ** attempt, 10))
+    return False
 
 
 def telegram_bot_worker(alert_queue):
@@ -92,29 +96,37 @@ def telegram_bot_worker(alert_queue):
 
     async def alert_listener():
         """Listen for alerts from the alert queue and send to Telegram."""
+        import queue as _queue
+
         while True:
             try:
-                if not alert_queue.empty():
-                    logger.info(f"Alert received from queue (size: {alert_queue.qsize()})")
-                    alert = alert_queue.get_nowait()
-                    severity = alert.get("severity", "INFO")
-                    message = alert.get("message", "")
-                    alert_type = alert.get("type", "info")
-                    logger.info(f"Processing alert: {alert_type} - {severity}")
+                try:
+                    alert = alert_queue.get(timeout=1.0)
+                except _queue.Empty:
+                    await asyncio.sleep(0.5)
+                    continue
+                except Exception:
+                    await asyncio.sleep(1.0)
+                    continue
+                logger.debug(f"Alert dequeued: {alert.get('type')} - {alert.get('severity')}")
+                severity = alert.get("severity", "INFO")
+                message = alert.get("message", "")
+                alert_type = alert.get("type", "info")
+                logger.debug(f"Processing alert: {alert_type} - {severity}")
 
-                    # Format alert message
-                    icons = {"CRITICAL": "\u26a0\ufe0f", "WARNING": "\u26a0\ufe0f", "INFO": "\u2139\ufe0f"}
-                    icon = icons.get(severity, "\u2139\ufe0f")
-                    text = f"{icon} *{severity}*\n\n{message}"
+                # Format alert message
+                icons = {"CRITICAL": "⚠️", "WARNING": "⚠️", "INFO": "ℹ️"}
+                icon = icons.get(severity, "ℹ️")
+                text = f"{icon} *{severity}*\n\n{message}"
 
-                    # Add inline buttons based on alert type
-                    buttons = _get_alert_buttons(alert_type)
+                # Add inline buttons based on alert type
+                buttons = _get_alert_buttons(alert_type)
 
-                    logger.info(f"Sending alert to Telegram: {message[:50]}...")
-                    success = send_to_telegram(text, buttons=buttons)
-                    logger.info(f"Telegram send result: {'success' if success else 'failed'}")
+                logger.debug(f"Sending alert to Telegram: {message[:50]}...")
+                success = send_to_telegram(text, buttons=buttons)
+                logger.debug(f"Telegram send result: {'success' if success else 'failed'}")
 
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.2)
             except Exception as e:
                 logger.error(f"Alert listener error: {e}", exc_info=True)
                 await asyncio.sleep(5)
@@ -135,6 +147,9 @@ def telegram_bot_worker(alert_queue):
                     _last_daily_date = today_key
                     summary = _get_summary_report()
                     text = format_daily_report(summary)
+                    from src.telegram.reports import enrich_report_with_shopkeeper_analytics
+                    text = enrich_report_with_shopkeeper_analytics(
+                        text, telegram_config.report_user_id)
                     logger.info(f"Sending daily report for {today_key}")
                     send_to_telegram(text)
                     # Sleep a full minute to avoid double-fire on the same match
@@ -157,6 +172,9 @@ def telegram_bot_worker(alert_queue):
                     _last_weekly_date = week_key
                     summary = _get_summary_report()
                     text = format_weekly_report(summary)
+                    from src.telegram.reports import enrich_report_with_shopkeeper_analytics
+                    text = enrich_report_with_shopkeeper_analytics(
+                        text, telegram_config.report_user_id)
                     logger.info(f"Sending weekly report for week {week_key}")
                     send_to_telegram(text)
                     await asyncio.sleep(61)

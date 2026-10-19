@@ -5,6 +5,7 @@ __pycache__/
 *.pyo
 *.pyd
 .Python
+.claude/worktrees/
 
 # Environment
 .env

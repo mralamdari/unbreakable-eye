@@ -211,3 +211,30 @@ class OpenVinoDetector(BaseDetector):
                     "error": str(e),
                 },
             ) from e
+
+    def predict_batch(self, frames: list[np.ndarray]) -> list[sv.Detections]:
+        """Batched OpenVINO inference — one compiled_model call for all frames."""
+        if not frames:
+            return []
+        try:
+            blobs = [self.preprocess(f) for f in frames]  # each (1,3,H,W)
+            batch = np.concatenate(blobs, axis=0).astype(np.float32)  # (B,3,H,W)
+            results = self.compiled_model([batch])[self.output_layer]
+            results = np.asarray(results)
+            # SSD output is usually (1,1,N,7) or (B,1,N,7) — normalize to per-frame
+            out: list[sv.Detections] = []
+            if results.ndim == 4 and results.shape[0] == len(frames):
+                per_frame = [results[i : i + 1] for i in range(len(frames))]
+            else:
+                # Model doesn't support batch dim — fall back to loop
+                return [self.predict(f) for f in frames]
+            for f, r in zip(frames, per_frame):
+                oh, ow = f.shape[:2]
+                out.append(self.postprocess(r, oh, ow))
+            return out
+        except Exception:
+            return [self.predict(f) for f in frames]
+
+    def close(self) -> None:
+        # OpenVINO releases on GC; drop refs explicitly for spawn workers
+        self.compiled_model = None  # type: ignore[assignment]

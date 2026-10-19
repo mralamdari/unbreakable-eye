@@ -3,20 +3,142 @@ import cv2
 import time
 import queue
 import psutil
-import functools
 import numpy as np
 import supervision as sv
 from loguru import logger
-from PIL import Image, ImageDraw, ImageFont
 from collections import defaultdict
 from src.core.config import settings
 from src.vision.factory import get_detector
 from src.vision.utils import create_session, preprocess_crop
 from src.engine.heatmap import HeatmapAccumulator
+from src.engine.overlay import draw_hud, draw_debug_hud, LOITER_COLOR_HEX, UNIDENTIFIED_COLOR_HEX
+from src.engine.shm_utils import frame_view, _letterbox_transform, _write_frame_to_slot_letterboxed,_write_frame_to_slot,_render_transform
+
+
 # fast_min_dist_to_customer is called inside db_writer, not pipeline
 from multiprocessing import shared_memory
+import colorsys
 
+
+# Per-customer visit-count cache for the client-view label. Refreshed from
+# db_writer replies (visit) and local state (dwell). Keyed by customer_id —
+# NOT tracker_id — so it survives tracker switches within a visit.
+_customer_visits: dict[int, int] = {}
+
+# Stable per-customer color: same person = same color across ALL cameras,
+# sessions, and tracker id switches. Tracker-based coloring re-rolls every
+# time ByteTrack loses a person (occlusion/bend), which reads as "broken" to
+# a buyer. Hashing the DB customer_id makes color an identity signal.
+def _customer_color_hex(customer_id: int, golden_angle: float =137.508) -> str:
+    hue = (int(customer_id) * golden_angle % 360) /360         # → 0.0–1.0
+    r, g, b = colorsys.hsv_to_rgb(hue, s=0.65, v=0.95)         # → floats 0–1
+    r, g, b = (int(round(c * 255)) for c in (r, g, b))         # → ints 0–255
+    return f"#{r:02X}{g:02X}{b:02X}"                           # → "#7FBF4D"
+
+# settings.PERSON_CLASS_ID = 0  # single source of truth — used both where embedder_worker
+                      # filters+tracks, and as process_frame's default
 SKIP_FRAME = (None, None, None, None)
+
+
+#####################3.2 Loitering detection
+def check_loitering(tracker_id,
+                    current_time,
+                    centroid,
+                    track_positions,
+                    loiter_threshold_pixels = 50,
+                    loiter_time_threshold = 10.0):
+    positions = track_positions[tracker_id]
+    # remove old entries older than loiter_time_threshold
+    while positions and positions[0][0] < current_time - loiter_time_threshold:
+        positions.pop(0)
+    positions.append((current_time, centroid))
+    
+    if len(positions) >= 2:
+        first_pos = positions[0][1]
+        displacement = np.linalg.norm(np.array(centroid) - np.array(first_pos))
+        duration = current_time - positions[0][0]
+        if displacement < loiter_threshold_pixels and duration >= loiter_time_threshold:
+            return True
+    return False    
+
+def normal_detections_subset(dets: sv.Detections, idxs: list[int]) -> sv.Detections:
+    """Return a copy of `dets` containing only the given indices (preserves
+    tracker_id so TraceAnnotator draws each person's own trail)."""
+    sub = dets[np.array(idxs, dtype=int)]
+    return sub
+# ─────────────────────────────────────────────────────────────────────────────
+# CROP DUMP (Step 1 — Re-ID debugging)
+
+# Saves the exact person crops that go to the embedding model so you can SEE
+# what OSNet receives when an ID churn happens (person bends, turns, etc).
+
+# Layout:  CROP_DUMP_DIR/cam{N}/tracker_{tid}/{frame}_{cust}_{dist}.jpg
+#   - frame counter in the name → chronological order per track
+#   - customer_id (or 'none') → shows which identity the system believed
+#   - match distance → how close the embedding was at that moment
+
+# Frequency: every CROP_DUMP_EVERY_N frames per track + ALWAYS on identity
+# change (track rebind / new customer). Capped per track to protect disk.
+# ─────────────────────────────────────────────────────────────────────────────
+def _dump_crops(cam_id, frame, crop_meta_list, dump_dir,
+                track_to_customer, frame_num, every_n, max_per_track,
+                counts, identity_changed=None, track_dist=None):
+    """
+    Save person crops for debugging.
+
+    Args:
+        frame: full BGR frame (native inference resolution).
+        crop_meta_list: [(crop_box, center, bw, bh, tracker_id, conf), ...]
+        identity_changed: optional set of tracker_ids whose customer binding
+            changed this frame — those always get saved regardless of every_n.
+        track_dist: optional dict {tracker_id: float} — match distance used
+            when the tracker last bound to its customer (NaN if unknown).
+    """
+    try:
+        for crop_box, center, bbox_w, bbox_h, tracker_id, conf in crop_meta_list:
+            x1, y1, x2, y2 = [int(v) for v in crop_box]
+            crop = frame[max(0, y1):y2, max(0, x1):x2]
+            if crop.size == 0:
+                continue
+
+            tid = int(tracker_id)
+            key = (cam_id, tid)
+            saved = counts.get(key, 0)
+
+            is_identity_change = bool(identity_changed and tid in identity_changed)
+            if not is_identity_change and (frame_num % every_n) != 0:
+                continue
+            if saved >= max_per_track and not is_identity_change:
+                continue
+
+            track_dir = os.path.join(dump_dir, f"cam{cam_id}", f"tracker_{tid}")
+            os.makedirs(track_dir, exist_ok=True)
+
+            cust = track_to_customer.get(tracker_id)
+            cust_str = f"cust{cust}" if cust is not None else "none"
+            dist = (track_dist or {}).get(tracker_id, float("nan"))
+            dist_str = f"d{dist:.3f}" if dist == dist else "d-nan"  # NaN-safe
+            ts = time.strftime("%H%M%S")
+            fname = f"f{frame_num:06d}_{cust_str}_{dist_str}_{ts}_{saved:03d}.jpg"
+
+            path = os.path.join(track_dir, fname)
+            # Save the RAW crop (what OSNet sees pre-resize) — full detail
+            cv2.imwrite(path, crop)
+            counts[key] = saved + 1
+
+            # Rotate: if way over cap, delete oldest (identity-change shots
+            # may push past cap slightly — acceptable for a debug feature)
+            if counts[key] > max_per_track * 2:
+                files = sorted(
+                    f for f in os.listdir(track_dir) if f.endswith(".jpg"))
+                for old in files[:len(files) - max_per_track]:
+                    try:
+                        os.remove(os.path.join(track_dir, old))
+                    except OSError:
+                        pass
+                counts[key] = max_per_track
+    except Exception as e:
+        logger.warning(f"crop dump failed: {e}")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # SHARED EMBEDDING WORKER
@@ -36,9 +158,18 @@ def shared_embedder_worker(
     routes embeddings back to each camera's embedder_worker.
     """
     pin_process([4,5])
-    print(f"DEBUG_EMBED: shared_embedder_worker started, queue={embed_input_queue}", flush=True)
-    embedder_session = create_session(settings.FEATURE_EXTRACTOR_MODEL, num_threads=2)
-    logger.info("Shared embedding worker started with single OSNet session")
+    logger.info("shared_embedder_worker starting, loading OSNet session...")
+    try:
+        # Resolve the Re-ID model through model_resolver: prefers a local
+        # ReID-trained OSNet (models/osnet/*.onnx), errors with clear
+        # instructions if only the useless ImageNet model is present.
+        from src.vision.model_resolver import _resolve_reid_model_path
+        reid_model_path = _resolve_reid_model_path()
+        embedder_session = create_session(reid_model_path, num_threads=2)
+    except Exception as e:
+        logger.critical(f"shared_embedder_worker CRASHED loading OSNet: {e}", exc_info=True)
+        raise  # let the process die visibly rather than silently
+    logger.info(f"Shared embedding worker started | model={reid_model_path}")
 
     while not stop_event.is_set():
         try:
@@ -50,11 +181,11 @@ def shared_embedder_worker(
         if request_id is None:
             break  # shutdown signal
 
-        # Run batched inference on the crops
+        
         if crops_onnx:
             try:
-                batch_input = np.stack(crops_onnx, axis=0)
-                embeddings = embedder_session.run(None, {"input": batch_input})[0]
+                batch = np.stack(crops_onnx, axis=0)   # (N, 3, 256, 128) instead of N separate (1, 3, 256, 128) calls
+                embeddings = embedder_session.run(None, {"input": batch})[0]
                 logger.info(f"Shared embedder: inferred {len(embeddings)} embeddings for cam {cam_id}")
             except Exception as e:
                 logger.error(f"Shared embedder inference failed for cam {cam_id}: {e}", exc_info=True)
@@ -89,63 +220,18 @@ def shared_embedder_worker(
 # SHOW_DEBUG_OVERLAY=true in that instance's env/.env. Falls back to the
 # clean client view if the setting doesn't exist yet.
 # ─────────────────────────────────────────────────────────────────────────
-SHOW_DEBUG_INFO = getattr(settings, "SHOW_DEBUG_OVERLAY", False)
 
-# Modern, muted palette (not supervision's default neon) — one color per
-# tracked person via color_lookup=TRACK, so two people on screen never look
-# identical the way they did with the default class-based coloring.
-OVERLAY_PALETTE_HEX = [
-    "#2EC4B6",  # teal
-    "#5C6BC0",  # indigo
-    "#FF7F66",  # coral
-    "#66BB6A",  # sage green
-    "#AB47BC",  # plum
-    "#26C6DA",  # cyan
-    "#EC7063",  # rose
-    "#42A5F5",  # sky blue
-]
-LOITER_COLOR_HEX = "#FFB627"   # amber — extended-dwell flag, deliberately not alarming red
+# SHOW_DEBUG_INFO = getattr(settings, "SHOW_DEBUG_OVERLAY", False)
 
-# Bundle a real font with the repo — headless Docker images have no system
-# fonts, and cv2's built-in Hershey font is what was making labels look
-# "robotic"/blurry. Get e.g. Inter or Poppins SemiBold (Google Fonts, free)
-# and drop it at this path. If it's missing we fall back to a basic PIL
-# bitmap font and log a warning instead of crashing the pipeline.
-FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "fonts")
-FONT_PATH = os.path.join(FONT_DIR, "Inter-SemiBold.ttf")
+#######################$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$
+SHOW_DEBUG_INFO = settings.SHOW_DEBUG_OVERLAY
 
-
-@functools.lru_cache(maxsize=8)
-def _load_font(path: str, size: int):
-    try:
-        return ImageFont.truetype(path, size)
-    except Exception:
-        logger.warning(
-            f"Overlay font not found at {path} — using low-quality fallback font. "
-            f"Add a .ttf there for production-quality text rendering."
-        )
-        return ImageFont.load_default()
 
 def pin_process(cores):
     try:
         psutil.Process(os.getpid()).cpu_affinity(list(cores))
     except Exception:
         pass
-    
-def frame_view(shm: shared_memory.SharedMemory, frame_shape, frame_bytes: int, idx: int):
-    offset = idx * frame_bytes
-    return np.ndarray(frame_shape, dtype=np.uint8, buffer=shm.buf, offset=offset)
-    
-# shared memory write helper
-def _write_frame_to_slot(shm, idx, frame, frame_shape, frame_bytes):
-    dst = frame_view(shm, frame_shape, frame_bytes, idx)
-    if frame.shape != frame_shape:
-        # INTER_AREA is the standard choice for shrinking (less aliasing than
-        # linear); only matters when frame is larger than the target slot.
-        interp = cv2.INTER_AREA if frame.shape[0] > frame_shape[0] else cv2.INTER_LINEAR
-        frame = cv2.resize(frame, (frame_shape[1], frame_shape[0]), interpolation=interp)
-    np.copyto(dst, frame)
-
 
 class VisionPipeline:
     def __init__(self,
@@ -247,7 +333,6 @@ class VisionPipeline:
         self.ctx = ctx
         self.RTSP_URL = RTSP_URL
         self.cam_id = CAM_ID
-        self.torso_ratio = 2/3
         self.free_slots = free_slots
         self.frame_ready_queue = frame_ready_queue
         self.det_queue  = det_queue
@@ -416,166 +501,6 @@ class VisionPipeline:
         )
         return frame.copy()
     
-#####################3.2 Loitering detection
-def check_loitering(tracker_id,
-                    current_time,
-                    centroid,
-                    track_positions,
-                    loiter_threshold_pixels = 50,
-                    loiter_time_threshold = 10.0):
-    positions = track_positions[tracker_id]
-    # remove old entries older than loiter_time_threshold
-    while positions and positions[0][0] < current_time - loiter_time_threshold:
-        positions.pop(0)
-    positions.append((current_time, centroid))
-    
-    if len(positions) >= 2:
-        first_pos = positions[0][1]
-        displacement = np.linalg.norm(np.array(centroid) - np.array(first_pos))
-        duration = current_time - positions[0][0]
-        if displacement < loiter_threshold_pixels and duration >= loiter_time_threshold:
-            return True
-    return False    
-
-def _pill(draw, xy, radius, fill):
-    draw.rounded_rectangle(xy, radius=radius, fill=fill)
-
-
-def draw_hud(frame_bgr, cam_label, in_store_count, alert_count):
-    """
-    Client-facing HUD: two small rounded pills instead of raw debug text
-    floating at fixed pixel coordinates. Sized relative to frame width so
-    it holds up if display resolution ever changes.
-
-    Left pill  : live indicator + camera/store label
-    Right pill : how many people are in frame right now
-    Below-right: amber alert pill, only shown when someone trips the
-                 extended-dwell check (loitering_tracker_ids)
-    """
-    h, w = frame_bgr.shape[:2]
-    font_size = max(16, int(h * 0.02))
-    font = _load_font(FONT_PATH, font_size)
-
-    pil_img = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)).convert("RGBA")
-    overlay = Image.new("RGBA", pil_img.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-
-    pad_x, pad_y = int(font_size * 0.9), int(font_size * 0.55)
-    margin = int(w * 0.015)
-    dot_r = max(4, font_size // 5)
-
-    # ── Left pill: live dot + camera label ──
-    left_text = cam_label
-    tb = draw.textbbox((0, 0), left_text, font=font)
-    text_w, text_h = tb[2] - tb[0], tb[3] - tb[1]
-    pill_w = pad_x * 3 + dot_r * 2 + text_w
-    pill_h = text_h + pad_y * 2
-    x0, y0 = margin, margin
-    x1, y1 = x0 + pill_w, y0 + pill_h
-    _pill(draw, [x0, y0, x1, y1], radius=pill_h // 2, fill=(18, 18, 22, 150))
-    dot_cx = x0 + pad_x + dot_r
-    dot_cy = y0 + pill_h // 2
-    draw.ellipse(
-        [dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r],
-        fill=(52, 199, 89, 255),   # green
-    )
-    draw.text(
-        (dot_cx + dot_r + pad_x * 0.6, y0 + pill_h // 2 - text_h // 2 - tb[1]),
-        left_text, font=font, fill=(255, 255, 255, 255),
-    )
-
-    # ── Right pill: live in-store count ──
-    right_text = f"{in_store_count} IN STORE" if in_store_count != 1 else "1 IN STORE"
-    tb2 = draw.textbbox((0, 0), right_text, font=font)
-    text_w2, text_h2 = tb2[2] - tb2[0], tb2[3] - tb2[1]
-    pill_w2 = pad_x * 2 + text_w2
-    pill_h2 = text_h2 + pad_y * 2
-    rx1 = w - margin
-    rx0 = rx1 - pill_w2
-    ry0 = margin
-    ry1 = ry0 + pill_h2
-    _pill(draw, [rx0, ry0, rx1, ry1], radius=pill_h2 // 2, fill=(18, 18, 22, 150))
-    draw.text(
-        (rx0 + pad_x, ry0 + pill_h2 // 2 - text_h2 // 2 - tb2[1]),
-        right_text, font=font, fill=(255, 255, 255, 255),
-    )
-
-    # ── Optional alert pill, directly under the count pill ──
-    if alert_count > 0:
-        alert_text = (
-            f"{alert_count} EXTENDED DWELL" if alert_count != 1 else "EXTENDED DWELL"
-        )
-        tb3 = draw.textbbox((0, 0), alert_text, font=font)
-        text_w3, text_h3 = tb3[2] - tb3[0], tb3[3] - tb3[1]
-        pill_w3 = pad_x * 2 + text_w3
-        pill_h3 = text_h3 + pad_y * 2
-        ax1 = w - margin
-        ax0 = ax1 - pill_w3
-        ay0 = ry1 + int(pad_y * 0.7)
-        ay1 = ay0 + pill_h3
-        r, g, b = tuple(int(LOITER_COLOR_HEX.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
-        _pill(draw, [ax0, ay0, ax1, ay1], radius=pill_h3 // 2, fill=(r, g, b, 210))
-        draw.text(
-            (ax0 + pad_x, ay0 + pill_h3 // 2 - text_h3 // 2 - tb3[1]),
-            alert_text, font=font, fill=(20, 20, 20, 255),
-        )
-
-    composed = Image.alpha_composite(pil_img, overlay).convert("RGB")
-    return cv2.cvtColor(np.array(composed), cv2.COLOR_RGB2BGR)
-
-
-def draw_debug_hud(frame_bgr, cam_id, fps, in_frame_count, unique_visitor_count, loiter_count):
-    """
-    Dev/ops stats panel (SHOW_DEBUG_INFO=True) — dense on purpose, this is
-    for you, not a client. Per-box tracker id / confidence / customer id /
-    dwell seconds are drawn separately by label_annotator (see process_frame
-    step 5); this is just the global numbers in one place.
-    """
-    h, w = frame_bgr.shape[:2]
-    font_size = max(16, int(h * 0.02))
-    font = _load_font(FONT_PATH, font_size)
-
-    pil_img = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)).convert("RGBA")
-    overlay = Image.new("RGBA", pil_img.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-
-    lines = [
-        f"CAM {cam_id}  |  FPS {fps:.1f}",
-        f"In frame: {in_frame_count}",
-        f"Unique visitors (cumulative): {unique_visitor_count}",
-        f"Loitering now: {loiter_count}",
-    ]
-
-    pad_x, pad_y = int(font_size * 0.8), int(font_size * 0.5)
-    line_gap = int(font_size * 0.35)
-    margin = int(w * 0.015)
-
-    line_sizes = []
-    max_w = 0
-    total_h = 0
-    for line in lines:
-        tb = draw.textbbox((0, 0), line, font=font)
-        lw, lh = tb[2] - tb[0], tb[3] - tb[1]
-        line_sizes.append((lh, tb))
-        max_w = max(max_w, lw)
-        total_h += lh + line_gap
-    total_h -= line_gap
-
-    panel_w = max_w + pad_x * 2
-    panel_h = total_h + pad_y * 2
-    x0, y0 = margin, margin
-    x1, y1 = x0 + panel_w, y0 + panel_h
-    _pill(draw, [x0, y0, x1, y1], radius=int(font_size * 0.4), fill=(15, 15, 18, 165))
-
-    cy = y0 + pad_y
-    for line, (lh, tb) in zip(lines, line_sizes):
-        draw.text((x0 + pad_x, cy - tb[1]), line, font=font, fill=(255, 255, 255, 255))
-        cy += lh + line_gap
-
-    composed = Image.alpha_composite(pil_img, overlay).convert("RGB")
-    return cv2.cvtColor(np.array(composed), cv2.COLOR_RGB2BGR)
-
-
 def process_frame(
     frame,
     detections,
@@ -602,8 +527,8 @@ def process_frame(
     loiter_trace_annotator=None,
     cam_label=None,
     display_frame=None,
-    scale=(1.0, 1.0),
-    person_class_id=0,
+    scale=(1.0, 1.0, 0.0, 0.0),
+    person_class_id=settings.PERSON_CLASS_ID,
     blur_annotator=None,
     heatmap_accumulator=None,
     analytics_queue=None,
@@ -612,6 +537,8 @@ def process_frame(
     alert_limiter=None,
     precomputed_embeddings=None,
     precomputed_crop_meta=None,
+    queue_detectors=None,     # {zone_id: QueueDetector} — Phase 4
+    queue_zone_names=None,    # {zone_id: str} — Phase 4
 ):
     # `frame` stays at native inference resolution end-to-end — it's what
     # embedding crops and zone/dwell logic are computed against, exactly as
@@ -634,12 +561,9 @@ def process_frame(
             annotated = draw_hud(render_base.copy(), cam_label, in_store_count=0, alert_count=0)
         return annotated
 
-    # ── 1. Filter & Track ──
-    if detections.class_id is not None:
-        detections = detections[detections.class_id == person_class_id]
-
-    detections = tracker.update_with_detections(detections)
-
+    # # ── 1. Filter & Track
+    # Already done on the embedder_worker
+    
     # ── 2. Zone analytics ──
     for zone_idx, (zone, zone_annotator, zone_box_ann) in enumerate(
             zip(zones, zone_annotators, zone_box_annotators)):
@@ -650,6 +574,17 @@ def process_frame(
 
         zone_dwell_start = dwell_start.setdefault(zone_idx, {})
         zone_dwell_total = dwell_total.setdefault(zone_idx, defaultdict(float))
+
+        # Phase 4 — queue detection: emit alert when the population in a
+        # queue-kind zone stays >= threshold for a sustained period.
+        if alert_queue is not None and queue_detectors:
+            qz_id = zone_ids[zone_idx] if zone_ids and zone_idx < len(zone_ids) else None
+            qd = queue_detectors.get(qz_id)
+            if qd is not None and qd.update(len(inside_now), time.time()):
+                qz_name = queue_zone_names.get(qz_id, f"zone {qz_id}")
+                from src.engine.alerts import emit_queue_alert
+                emit_queue_alert(alert_queue, cam_id, qz_name,
+                                 len(inside_now), qd.sustained_sec, alert_limiter)
 
         for tid in inside_now:
             if tid not in zone_dwell_start:
@@ -704,16 +639,22 @@ def process_frame(
 
     # Heatmap: add positions scaled to display resolution
     # Analytics: emit detection events (throttled to ~1/sec per track)
+    _lk = getattr(process_frame, "_last_known_pos", {})
     _last_det_event = getattr(process_frame, "_last_det_event", {})
+    scale_x, scale_y, offset_x, offset_y = scale
     now = time.time()
     for det in detections:
-        det_box, _, det_conf, _, tracker_id, _ = det
+        det_box, det_mask, det_conf, class_id, tracker_id, data = det
         if tracker_id is None:
             continue
         cx = (det_box[0] + det_box[2]) / 2
         cy = (det_box[1] + det_box[3]) / 2
-        if heatmap_accumulator is not None:
-            heatmap_accumulator.add_position(cx * scale[0], cy * scale[1], now)
+        center_point = (cx, cy)
+
+        # Track last known position for track handoff (bend / occlusion)
+        _lk[int(tracker_id)] = center_point
+        if heatmap_accumulator is not None and settings.HEATMAP_ENABLED:
+            heatmap_accumulator.add_position(cx * scale_x - offset_x, cy * scale_y - offset_y, now)
         # Emit detection event at most once per tracker per second
         if analytics_queue is not None and _last_det_event.get(tracker_id, 0) < now - 1.0:
             _last_det_event[tracker_id] = now
@@ -732,23 +673,13 @@ def process_frame(
                 }))
             except Exception:
                 pass
-    process_frame._last_det_event = _last_det_event
-
-    for det in detections:
-        det_box, det_mask, det_conf, class_id, tracker_id, data = det
-        if tracker_id is None:
-            continue
-
-        cx = (det_box[0] + det_box[2]) / 2
-        cy = (det_box[1] + det_box[3]) / 2
-        center_point = (cx, cy)
-
-        if check_loitering(tracker_id, time.time(), center_point, track_positions):
+       
+        if check_loitering(tracker_id, now, center_point, track_positions):
             loitering_tracker_ids.add(tracker_id)
             # Emit loitering alert
             if alert_queue is not None and alert_limiter is not None:
                 from src.engine.alerts import emit_loitering_alert
-                duration = time.time() - track_positions[tracker_id][0][0]
+                duration = now - track_positions[tracker_id][0][0]
                 emit_loitering_alert(
                     alert_queue, cam_id, tracker_id,
                     track_to_customer.get(tracker_id),
@@ -759,14 +690,16 @@ def process_frame(
             input_tensor, crop_box, center_point, bbox_w, bbox_h, crop_flag = preprocess_crop(
                 frame, det_box,
                 model_input_size=(256, 128),
-                torso_ratio=1)
+                torso_ratio=settings.TORSO_RATIO)
             if not crop_flag:
                 unique_visitors.add(tracker_id)
                 crops_onnx.append(input_tensor)
                 crop_meta.append((
                     crop_box, center_point, bbox_w, bbox_h,
-                    int(tracker_id), det_conf))
-
+                    int(tracker_id), det_conf))  
+                   
+    process_frame._last_known_pos = _lk
+    process_frame._last_det_event = _last_det_event
     # ── 4. Embedding & Re-ID ──
     # Build as a dict: tracker_id -> label string
     # This avoids any index mismatch — we join to detections later by tracker_id
@@ -777,8 +710,8 @@ def process_frame(
         embeddings = precomputed_embeddings
         crop_meta = precomputed_crop_meta
     elif crops_onnx and run_embedding and embedder_session is not None:
-        batch_input = np.stack(crops_onnx, axis=0)
-        embeddings = embedder_session.run(None, {"input": batch_input})[0]
+        batch = np.stack(crops_onnx, axis=0)   # (N, 3, 256, 128) instead of N separate (1, 3, 256, 128) calls
+        embeddings = embedder_session.run(None, {"input": batch})[0]
     else:
         embeddings = None
 
@@ -796,47 +729,163 @@ def process_frame(
                     "min_dist_to_customer",
                     emb, customer_id, request_id, cam_id
                 ))
-                rid, min_dist = response_queue.get()
-                for _ in range(10):
-                    if rid == request_id:
+                # Drain until we find OUR response, bounded by a total deadline.
+                # Avoids the for/else + 10-iteration bug where a stale-response
+                # flood silently discards the real reply.
+                min_dist = 0.0
+                _dist_deadline = time.time() + 5.0
+                _dist_matched = False
+                while time.time() < _dist_deadline:
+                    _remain = _dist_deadline - time.time()
+                    try:
+                        _drid, _dval = response_queue.get(timeout=_remain)
+                    except queue.Empty:
                         break
-                    logger.warning(f"Stale min_dist response drained: {rid} != {request_id}")
-                    rid, min_dist = response_queue.get()
+                    if _drid == request_id:
+                        min_dist = _dval
+                        _dist_matched = True
+                        break
+                    # stale reply meant for a different tracker — discard and keep waiting
+                    logger.debug(f"min_dist stale drained: {_drid} != {request_id}")
+                if not _dist_matched:
+                    logger.warning(f"min_dist timeout for {request_id} — skipping frame update")
+                    continue
 
                 if min_dist > settings.DIVERSITY_THRESHOLD:
-                    logger.info(f"Storing new embedding for customer {customer_id} (dist={min_dist:.3f})")
+                    logger.debug(f"Storing new embedding for customer {customer_id} (dist={min_dist:.3f})")
                     db_queue.put(("store_embedding", customer_id, cam_id, emb,
-                                  time.time(), center_point, bbox_w, bbox_h))
+                                  time.time(), center_point, bbox_w, bbox_h,
+                                  confidence_score, int(tracker_id), settings.EMA_ALPHA))
                 else:
-                    logger.info(f"Customer {customer_id} matched (dist={min_dist:.3f})")
+                    logger.debug(f"Customer {customer_id} matched (dist={min_dist:.3f})")
                     db_queue.put(("update_customer_last_seen", customer_id, time.time()))
+
+                _tdist = getattr(process_frame, "_track_dist", {})
+                _tdist[int(tracker_id)] = float(min_dist)
+                process_frame._track_dist = _tdist
+                # Track visit count (same visit — not a new registration).
+                _customer_visits[customer_id] = _customer_visits.get(customer_id, 1) + 1
             else:
+                # Fresh registration or re-match: db_writer replies with
+                # (rid, customer_id, is_new, match_dist). is_new is ONLY
+                # bound on this path — the known-customer path above uses
+                # min_dist instead.
                 logger.info(f"Registering new person for cam {cam_id}, tracker {tracker_id}")
                 request_id = f"match_{cam_id}_{tracker_id}_{time.time()}"
+                # Exclude customers already owned by live trackers on THIS
+                # camera — the final disambiguator for two strangers in the
+                # same outfit standing near each other (both alive, one spot):
+                # an owned customer can't be claimed by a second tracker.
+                owned_ids = {
+                    cid for tid, cid in track_to_customer.items() if tid != tracker_id
+                }
                 db_queue.put((
                     "match_or_register",
                     emb, cam_id, time.time(), request_id,
-                    center_point, bbox_w, bbox_h, tracker_id, confidence_score
+                    center_point, bbox_w, bbox_h, tracker_id, confidence_score,
+                    owned_ids,
                 ))
-                # Drain stale responses left in the queue from a previous
-                # pipeline run. The assert that was here killed the embedder
-                # process on restart, crashing the container with exit 135.
-                rid, customer_id, is_new, match_dist = response_queue.get()
-                for _ in range(10):
-                    if rid == request_id:
+                # Wait for OUR response, draining stale replies from prior
+                # pipeline runs along the way. The old code used a bounded
+                # for-loop with a `for/else: continue` that silently dropped
+                # the request when >10 stale messages were in the queue, and
+                # a `break` on `queue.Empty` that fell through with a STALE
+                # rid — binding the tracker to the wrong customer. Both
+                # caused the persistent "identifying..." label.
+                customer_id = None
+                is_new = False
+                match_dist = float("inf")
+                _match_deadline = time.time() + 5.0
+                while time.time() < _match_deadline:
+                    _remain = _match_deadline - time.time()
+                    try:
+                        _mrid, _cid, _isnew, _mdist = response_queue.get(timeout=_remain)
+                    except queue.Empty:
                         break
-                    logger.warning(f"Stale response drained: {rid} != {request_id}")
-                    rid, customer_id, is_new, match_dist = response_queue.get()
-                else:
-                    logger.error(f"No correct response after draining for {request_id}")
+                    if _mrid == request_id:
+                        customer_id = _cid
+                        is_new = _isnew
+                        match_dist = _mdist
+                        break
+                    logger.debug(f"match stale drained: {_mrid} != {request_id}")
+
+                if customer_id is None:
+                    logger.warning(
+                        f"match_or_register TIMEOUT for {request_id} — will retry next frame"
+                    )
                     continue
 
+                logger.info(
+                    f"Tracker {tracker_id} cam={cam_id} bound to customer #{customer_id} "
+                    f"(is_new={is_new}, dist={match_dist:.3f})")
+
+                # Upper-body fallback (Fix 4): when the full-body match was
+                # weak (dist > REID_THRESHOLD, meaning we only accepted via a
+                # loose tier) or created a brand-new customer, retry once
+                # with a TORSO-ONLY crop. When a person bends, the legs fold
+                # but the shirt/torso stays visible and stable — the upper-
+                # body embedding often matches the standing gallery even when
+                # the full-body one doesn't. Only retry for re-matches (not
+                # new registrations with no history to match against).
+                if not is_new and match_dist > settings.REID_THRESHOLD:
+                    _t_tensor, _t_box, _t_ctr, _tw, _th, _t_flag = preprocess_crop(
+                        frame, det_box, model_input_size=(256, 128), torso_ratio=settings.TORSO_RATIO)
+                    if not _t_flag and embedder_session is not None:
+                        try:
+                            _t_emb = embedder_session.run(
+                                None, {"input": _t_tensor[np.newaxis]})[0][0].flatten()
+                            _t_emb = _t_emb / (np.linalg.norm(_t_emb) + 1e-8)
+                            _t_req = f"tmatch_{cam_id}_{tracker_id}_{time.time()}"
+                            db_queue.put((
+                                "match_or_register",
+                                _t_emb, cam_id, time.time(), _t_req,
+                                center_point, _tw, _th, tracker_id,
+                                confidence_score, owned_ids))
+                            _t_deadline = time.time() + 3.0
+                            while time.time() < _t_deadline:
+                                try:
+                                    _trid, _tcid, _tnew, _tdist = \
+                                        response_queue.get(timeout=_t_deadline - time.time())
+                                except queue.Empty:
+                                    break
+                                if _trid == _t_req:
+                                    if _tcid is not None and not _tnew \
+                                            and _tdist < match_dist:
+                                        logger.info(
+                                            f"Torso fallback: tracker {tracker_id} "
+                                            f"re-bound #{customer_id} -> #{_tcid} "
+                                            f"(dist {match_dist:.3f} -> {_tdist:.3f})")
+                                        customer_id = _tcid
+                                        match_dist = _tdist
+                                        track_to_customer[tracker_id] = _tcid
+                                    break
+                        except Exception as e:
+                            logger.debug(f"Torso fallback failed for {tracker_id}: {e}")
+
+                # Crop dump: mark this tracker as identity-changed so its crop
+                # is always saved (the "ID just changed" moments are the whole
+                # point of the dump). Stored as a function attribute — the
+                # embedder_worker caller reads it after process_frame returns.
+                _changed = getattr(process_frame, "_identity_changed", set())
+                _changed.add(int(tracker_id))
+                process_frame._identity_changed = _changed
+                _tdist = getattr(process_frame, "_track_dist", {})
+                _tdist[int(tracker_id)] = float(match_dist)
+                process_frame._track_dist = _tdist
                 track_to_customer[tracker_id] = customer_id
                 if not is_new and match_dist > settings.DIVERSITY_THRESHOLD:
                     db_queue.put(("store_embedding", customer_id, cam_id, emb,
-                                  time.time(), center_point, bbox_w, bbox_h))
+                                  time.time(), center_point, bbox_w, bbox_h,
+                                  0.0, int(tracker_id), settings.EMA_ALPHA))
                 else:
                     db_queue.put(("update_customer_last_seen", customer_id, time.time()))
+
+                # Visit count from the db_writer reply: is_new=True means
+                # first-ever registration (visit 1); a re-match keeps or
+                # starts its running count.
+                _customer_visits[customer_id] = (
+                    1 if is_new else _customer_visits.get(customer_id, 1)
+                )
 
             label_map[tracker_id] = (
                 f"#Track:{int(tracker_id)} {confidence_score:.2f} ID:{customer_id}")
@@ -844,6 +893,9 @@ def process_frame(
     # ── 5. Build labels aligned to detections ──
     # One label per detection, in the same order as detections.
     # This is the ONLY place labels list is built — guarantees len(labels) == len(detections).
+    now_ts = time.time()
+    zone0_dwell_start = dwell_start.get(0, {})
+    _tdist = getattr(process_frame, "_track_dist", {})
     labels = []
     for det in detections:
         _, _, det_conf, _, tracker_id, _ = det
@@ -852,23 +904,43 @@ def process_frame(
             labels.append("?")
             continue
 
-        if tracker_id in label_map:
-            # Got a fresh embedding this frame
-            labels.append(label_map[tracker_id])
-        elif tracker_id in track_to_customer:
-            # Known from a previous frame, no new embedding this frame
-            customer_id = track_to_customer[tracker_id]
-            labels.append(f"#Track:{int(tracker_id)} ID:{customer_id}")
+        customer_id = track_to_customer.get(tracker_id)
+        dist = _tdist.get(int(tracker_id)) if tracker_id is not None else None
+        dist_str = f" • d={dist:.3f}" if dist is not None else ""
+
+        if not SHOW_DEBUG_INFO and customer_id is not None:
+            # Client view — the shopkeeper label: stable customer identity,
+            # visit number (3rd visit), live dwell in current zone.
+            visits = _customer_visits.get(customer_id, 1)
+            visit_str = "new" if visits <= 1 else f"{visits} visits"
+            dwell_str = ""
+            if tracker_id in zone0_dwell_start:
+                dwell_str = f" • {now_ts - zone0_dwell_start[tracker_id]:.0f}s in zone"
+            labels.append(f"ID# {customer_id} • {visit_str}{dwell_str}")
+        elif tracker_id in label_map:
+            # Debug view — raw ops detail: tracker id, confidence, db id, distance
+            labels.append(label_map[tracker_id] + dist_str)
+        elif customer_id is not None:
+            # Known from a previous frame, no fresh embedding this frame
+            if SHOW_DEBUG_INFO:
+                labels.append(f"#Track: {int(tracker_id)} ID# {customer_id} Conf# {det_conf:.2f}")
+                
+            else:
+                visits = _customer_visits.get(customer_id, 1)
+                visit_str = "new" if visits <= 1 else f"{visits} visits"
+                dwell_str = ""
+                if tracker_id in zone0_dwell_start:
+                    dwell_str = f" • {now_ts - zone0_dwell_start[tracker_id]:.0f}s in zone"
+                labels.append(f"ID# {customer_id} • {visit_str}{dwell_str}")
+                
         else:
             # Tracker exists but not yet identified (first appearance, crop was bad)
-            labels.append(f"#Track:{int(tracker_id)} ?")
+            labels.append(f"#Track:{int(tracker_id)} Conf# {det_conf:.2f}")
 
     if SHOW_DEBUG_INFO:
         # Append live dwell time + loiter flag to each label. zone 0 is the
         # only zone right now (see note above about it covering the whole
         # frame) so dwell here effectively means "time visible in frame."
-        zone0_dwell_start = dwell_start.get(0, {})
-        now_ts = time.time()
         augmented = []
         for det, label in zip(detections, labels):
             _, _, _, _, tracker_id, _ = det
@@ -885,10 +957,10 @@ def process_frame(
     # Build a display-resolution copy of detections for drawing only — crop
     # and zone/dwell logic above already ran against the original native-
     # resolution `detections` and is untouched by this.
-    scale_x, scale_y = scale
-    if len(detections) > 0 and (scale_x != 1.0 or scale_y != 1.0):
+    if len(detections) > 0:
         display_xyxy = detections.xyxy.astype(np.float32) * np.array(
-            [scale_x, scale_y, scale_x, scale_y], dtype=np.float32)
+            [scale_x, scale_y, scale_x, scale_y], dtype=np.float32) - np.array(
+            [offset_x, offset_y, offset_x, offset_y], dtype=np.float32)
     else:
         display_xyxy = detections.xyxy
     display_detections = sv.Detections(
@@ -907,10 +979,10 @@ def process_frame(
             annotated = box_annotator.annotate(annotated, display_detections)
             annotated = label_annotator.annotate(annotated, display_detections, labels)
         else:
-            # Client view: corner-bracket boxes, one color per person via
-            # color_lookup=TRACK (set on corner_annotator/trace_annotator in
-            # embedder_worker), amber for anyone flagged as loitering. No
-            # tracker ids, no confidence scores, no db customer ids on screen.
+            # Client view: one STABLE COLOR PER CUSTOMER (identity signal —
+            # same person = same color across cameras and tracker switches),
+            # amber for anyone flagged as loitering, and the shopkeeper label
+            # ("Customer #12 • 3 visits • 42s in zone") drawn under the box.
             tracker_ids = display_detections.tracker_id
             is_loitering = np.array(
                 [tid is not None and tid in loitering_tracker_ids for tid in tracker_ids]
@@ -920,11 +992,54 @@ def process_frame(
             loiter_dets = display_detections[is_loitering]
 
             if len(normal_dets) > 0:
-                annotated = trace_annotator.annotate(annotated, normal_dets)
-                annotated = corner_annotator.annotate(annotated, normal_dets)
+                # Per-customer color: build a per-detection annotator view by
+                # splitting detections by customer color group.
+                tids = normal_dets.tracker_id
+                normal_labels = [lab for lab, keep in zip(labels, ~is_loitering) if keep]
+                by_color: dict[str, list[int]] = defaultdict(list)
+                for i, tid in enumerate(tids):
+                    if tid is None:
+                        continue
+                    cid = track_to_customer.get(tid)
+                    key = _customer_color_hex(cid) if cid is not None else UNIDENTIFIED_COLOR_HEX
+                    by_color[key].append(i)
+
+                for hex_color, idxs in by_color.items():
+                    sel = sv.Color.from_hex(hex_color)
+                    sub = normal_detections_subset(normal_dets, idxs)
+                    corner = sv.BoxCornerAnnotator(
+                        color=sel, thickness=corner_annotator.thickness,
+                        corner_length=corner_annotator.corner_length,
+                    )
+                    # NOTE: TraceAnnotator stores its length inside
+                    # self.trace.max_size (no .trace_length attribute).
+                    trace = sv.TraceAnnotator(
+                        color=sel,
+                        trace_length=getattr(
+                            trace_annotator.trace, "max_size", 30),
+                        thickness=trace_annotator.thickness,
+                    )
+                    annotated = trace.annotate(annotated, sub)
+                    annotated = corner.annotate(annotated, sub)
+
+                # Labels under boxes (per-customer text)
+                label_ann = sv.LabelAnnotator(
+                    color=sv.Color.WHITE, text_color=sv.Color.BLACK,
+                    text_position=sv.Position.BOTTOM_CENTER,
+                )
+                annotated = label_ann.annotate(
+                    annotated, normal_dets, normal_labels)
+
             if len(loiter_dets) > 0:
                 annotated = loiter_trace_annotator.annotate(annotated, loiter_dets)
                 annotated = loiter_corner_annotator.annotate(annotated, loiter_dets)
+                loiter_labels = [lab for lab, keep in zip(labels, is_loitering) if keep]
+                label_ann = sv.LabelAnnotator(
+                    color=sv.Color.from_hex(LOITER_COLOR_HEX),
+                    text_color=sv.Color.BLACK,
+                    text_position=sv.Position.BOTTOM_CENTER,
+                )
+                annotated = label_ann.annotate(annotated, loiter_dets, loiter_labels)
 
     fps_monitor.tick()
 
@@ -950,6 +1065,77 @@ def process_frame(
     # Privacy blur — applied last so it covers all annotations on person regions
     if blur_annotator is not None and settings.PRIVACY_BLUR and len(display_detections) > 0:
         annotated = blur_annotator.annotate(scene=annotated, detections=display_detections)
+
+
+    _active_tids = {int(tid) for tid in detections.tracker_id if tid is not None}
+
+    # ── Track handoff (BoT-SORT style re-activation) ──────────────────────────
+    # When a tracker dies (person bent over, brief occlusion, detector miss),
+    # remember its customer + position + death time. When a NEW unbound
+    # tracker appears at the same spot shortly after, inherit the customer
+    # identity instead of re-running Re-ID from scratch against a gallery
+    # that likely has no bent-pose embedding.
+    #
+    # Registry: { dead_tracker_id: (customer_id, cx, cy, death_time) }
+    _dead_registry = getattr(process_frame, "_dead_registry", {})
+
+    # 1. Record deaths: trackers that had a customer but are gone this frame.
+    # CRITICAL: also remove them from track_to_customer — otherwise their
+    # customer stays "owned" forever and fast_match excludes every existing
+    # customer from new trackers (dist=inf for all → new ID every time).
+    for tid, cid in list(track_to_customer.items()):
+        if int(tid) not in _active_tids:
+            _last_pos = getattr(process_frame, "_last_known_pos", {}).get(int(tid))
+            if _last_pos is not None:
+                _dead_registry[int(tid)] = (cid, _last_pos[0], _last_pos[1], now_ts)
+            del track_to_customer[tid]   # release ownership
+    process_frame._dead_registry = _dead_registry
+
+    
+    # Prune _track_dist: drop entries for trackers no longer in this frame
+    _td = getattr(process_frame, "_track_dist", {})
+    for stale_tid in [k for k in _td if k not in _active_tids]:
+        del _td[stale_tid]
+    # Prune stale last-known positions (keep one extra frame for handoff lookup)
+    _lk = getattr(process_frame, "_last_known_pos", {})
+    for stale_tid in [k for k in _lk if k not in _active_tids]:
+        del _lk[stale_tid]
+
+    # 2. Expire stale entries (older than HANDOFF_WINDOW seconds)
+    HANDOFF_WINDOW = 3.0   # seconds — a bend or brief occlusion
+    HANDOFF_RADIUS = 120.0 # px — new track must appear near the dead one
+    _dead_registry = {
+        k: v for k, v in _dead_registry.items()
+        if now_ts - v[3] <= HANDOFF_WINDOW
+    }
+
+    # 3. Inherit: unbound trackers appearing near a recent death claim the ID
+    if _dead_registry:
+        _last_known = getattr(process_frame, "_last_known_pos", {})
+        for det in detections:
+            _, _, _, _, tracker_id, _ = det
+            if tracker_id is None or int(tracker_id) in track_to_customer:
+                continue
+            _pos = _last_known.get(int(tracker_id))
+            if _pos is None:
+                continue
+            for _dtid, (_dcid, _dx, _dy, _dtime) in list(_dead_registry.items()):
+                _dist = ((_pos[0] - _dx) ** 2 + (_pos[1] - _dy) ** 2) ** 0.5
+                if _dist <= HANDOFF_RADIUS:
+                    track_to_customer[tracker_id] = _dcid
+                    logger.info(
+                        f"Track handoff: tracker {int(tracker_id)} inherited "
+                        f"customer #{_dcid} from dead tracker {_dtid} "
+                        f"(dist={_dist:.0f}px, {now_ts - _dtime:.1f}s ago)")
+                    # Record identity change for crop dump
+                    _changed = getattr(process_frame, "_identity_changed", set())
+                    _changed.add(int(tracker_id))
+                    process_frame._identity_changed = _changed
+                    del _dead_registry[_dtid]
+                    break
+        process_frame._dead_registry = _dead_registry
+    process_frame._dead_registry = _dead_registry
+    process_frame._last_known_pos = _lk
 
     return annotated
 
@@ -979,7 +1165,8 @@ def reader_worker(rtsp_url,
     native_shm = shared_memory.SharedMemory(name=native_shm_name)
 
     # frame_shape is (H, W, C) — e.g. (1080, 1920, 3)
-    target_h, target_w = frame_shape[0], frame_shape[1]
+    # Resolution requests omitted — RTSP via FFmpeg backend ignores them;
+    # _write_frame_to_slot handles resizing to inference resolution.
 
     cap = None
     first_attempt = True
@@ -990,25 +1177,31 @@ def reader_worker(rtsp_url,
     last_frame_time = time.time()
 
     def _open_capture(url):
-        """Open VideoCapture and request target resolution + minimal buffering."""
+        """Open VideoCapture with minimal buffering for real-time RTSP streaming.
+
+        Key: CAP_PROP_BUFFERSIZE=1 minimizes internal buffer latency.
+        Resolution requests omitted — RTSP via FFmpeg backend ignores them.
+        """
         c = cv2.VideoCapture(url)
         if not c.isOpened():
             return None
-        # Ask driver for target resolution — note this is frequently a no-op
-        # for RTSP streams: OpenCV's FFmpeg backend generally decodes
-        # whatever resolution the stream is actually encoded at and just
-        # ignores this request (unlike USB/V4L2 cameras, which usually do
-        # honor it). Don't assume `frame.shape` below matches (target_h,
-        # target_w) — _write_frame_to_slot resizes down regardless, and
-        # that's exactly the frame we also capture at full detail for
-        # native_shm below.
-        c.set(cv2.CAP_PROP_FRAME_WIDTH,  target_w)
-        c.set(cv2.CAP_PROP_FRAME_HEIGHT, target_h)
         # Keep OpenCV internal buffer at 1 frame so we always read the newest frame,
         # not a frame that was decoded 200 ms ago sitting in a 10-frame buffer.
+        # This is the critical setting for real-time RTSP playback speed.
         c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         return c
+    
+    # One-time — must use the camera's REAL native resolution (yours is
+    # 1280x720). Fix settings.NATIVE_HEIGHT/NATIVE_WIDTH to 720/1280 first —
+    # this transform is silently wrong if that still says 1080/1920.
+    letterbox_params = _letterbox_transform(
+        settings.NATIVE_HEIGHT, settings.NATIVE_WIDTH,
+        frame_shape[0], frame_shape[1]
+    )
 
+    # NOTE: pred recording lives in embedder_worker (opt-in via PRED_RECORD_ENABLED),
+    # not here — reader only moves bytes.
+        
     while not stop_event.is_set():
         if not online:
             if cap is not None:
@@ -1066,7 +1259,6 @@ def reader_worker(rtsp_url,
 
         last_frame_time = time.time()
         consecutive_failures = 0
-
         # Signal to generate() in main.py that at least one real frame
         # arrived — switches the MJPEG stream from the offline image to live.
         if not has_frame.value:
@@ -1080,7 +1272,8 @@ def reader_worker(rtsp_url,
         except queue.Empty:
             continue   # drop frame; don't stall
 
-        _write_frame_to_slot(shm, idx, frame, frame_shape, frame_bytes)
+
+        _write_frame_to_slot_letterboxed(shm, idx, frame, frame_shape, frame_bytes, letterbox_params)
         # Same source frame, resized (usually downscaled, since `frame` is
         # most likely the stream's real resolution — see note above) to
         # display resolution instead of inference resolution. This is what
@@ -1146,7 +1339,8 @@ def embedder_worker(
     line_thickness = max(2, round(dh_px * 0.0028))
     corner_len = round(dh_px * 0.025)
 
-    palette = sv.ColorPalette.from_hex(OVERLAY_PALETTE_HEX)
+    palette = sv.ColorPalette.from_hex(
+            [_customer_color_hex(i) for i in range(8)])
     loiter_color = sv.Color.from_hex(LOITER_COLOR_HEX)
 
     # Old ops/debug annotators (SHOW_DEBUG_INFO=True) — now colored by track
@@ -1206,6 +1400,21 @@ def embedder_worker(
         zone_ids = [0]
         logger.info(f"No zones for camera {cam_id}, using full-frame fallback")
 
+    # Line zones (Phase 2) — entry/exit counting. Loaded alongside area zones;
+    # each line zone produces crossing events written to line_crossings.
+    line_zones = [z for z in db_zones if z.zone_type == "line" and z._line_zone is not None]
+    if line_zones:
+        logger.info(f"Loaded {len(line_zones)} line zone(s) for camera {cam_id}")
+
+    # Phase 4 — queue zones (zone_kind='queue'): one QueueDetector per zone
+    from src.engine.alerts import QueueDetector
+    queue_zones = [
+        (z, QueueDetector(threshold=3, sustained_sec=60.0, cooldown_sec=600.0))
+        for z in db_zones if getattr(z, "zone_kind", "general") == "queue" and z._sv_zone is not None
+    ]
+    if queue_zones:
+        logger.info(f"Loaded {len(queue_zones)} queue zone(s) for camera {cam_id}")
+
     zone_annotators = [
         sv.PolygonZoneAnnotator(
             zone=zone,
@@ -1226,10 +1435,53 @@ def embedder_worker(
     ZONE_RELOAD_INTERVAL = 30  # seconds
     _frame_count = 0
 
+    # ── Track-before-match gating state (Step 3) ──
+    # tracker_id -> last time we sent its crop for embedding. Bound tracks
+    # re-embed only once per REEMBED_INTERVAL; unbound tracks embed every frame.
+    REEMBED_INTERVAL = 1.0  # seconds
+    _reembed_last: dict = {}
+
+    # ── Crop dump (Step 1) state ──
+    crop_dump_enabled = settings.CROP_DUMP_ENABLED
+    crop_dump_dir = settings.CROP_DUMP_DIR
+    crop_dump_every_n = max(1, settings.CROP_DUMP_EVERY_N)
+    crop_dump_max = max(1000, settings.CROP_DUMP_MAX_PER_TRACK)
+    _crop_dump_counts: dict = {}   # (cam_id, tracker_id) -> images saved
+    if crop_dump_enabled:
+        _dump_root = os.path.join(crop_dump_dir, f"cam{cam_id}")
+        os.makedirs(_dump_root, exist_ok=True)
+        logger.info(f"CROP DUMP enabled → {_dump_root} "
+                    f"(every {crop_dump_every_n} frames, max {crop_dump_max}/track)")
+
+    # Pred recording (opt-in eval) — scoped to embedder_worker, not reader.
+    # gt_store lives in scripts/, not src/ — import tolerantly so a missing
+    # module can never crash the pipeline (was ModuleNotFoundError in prod).
+    pred_recording_enabled: bool = settings.PRED_RECORD_ENABLED
+    pred_store = None  # type: ignore[assignment]
+    if pred_recording_enabled:
+        try:
+            try:
+                from src.engine.gt_store import GroundTruthStore  # type: ignore
+            except ModuleNotFoundError:
+                from scripts.gt_store import GroundTruthStore  # type: ignore
+            pred_store = GroundTruthStore(f"comparison_outputs/pred_cam_{cam_id}.sqlite")
+            logger.debug(f"[PRED RECORD] cam={cam_id} recording enabled")
+        except Exception as e:
+            logger.warning(f"[PRED RECORD] disabled — gt_store unavailable: {e}")
+            pred_recording_enabled = False
+            pred_store = None
+
     # Alert rate limiter
     from src.engine.alerts import AlertRateLimiter
     alert_limiter = AlertRateLimiter(cooldown_seconds=300)
-
+    letterbox_params = _letterbox_transform(
+    settings.NATIVE_HEIGHT, settings.NATIVE_WIDTH,
+    frame_shape[0], frame_shape[1]
+    )
+    render_transform = _render_transform(
+        letterbox_params, settings.NATIVE_HEIGHT, settings.NATIVE_WIDTH, display_shape
+    )
+    
     # dwell time tracking
     dwell_start = {}   # tracker_id -> enter_time
     dwell_total = defaultdict(float)  # tracker_id -> total accumulated seconds
@@ -1265,18 +1517,50 @@ def embedder_worker(
             # look sharp now instead of blurry.
             native_frame = frame_view(native_shm, display_shape, display_bytes, idx).copy()
             if xyxy is not None:
-                detections = sv.Detections(
-                    xyxy=xyxy, confidence=confidence, class_id=class_id)
-                # Run ByteTrack BEFORE the shared embedder path so tracker_ids
-                # are available for Re-ID.
-                detections = tracker.update_with_detections(detections)
-                _last_valid_detections = detections
-                run_embedding = True
+                raw_detections = sv.Detections(xyxy=xyxy, confidence=confidence, class_id=class_id)
             else:
-                # Real frame, but detector found nothing
-                detections    = sv.Detections.empty()
-                _last_valid_detections = detections
-                run_embedding = False
+                raw_detections = sv.Detections.empty()
+
+            if raw_detections.class_id is not None:
+                raw_detections = raw_detections[raw_detections.class_id == settings.PERSON_CLASS_ID]
+            
+            # The ONLY tracker.update_with_detections() call in the whole pipeline now.
+            # process_frame() must not call it again — see step 3.
+            detections = tracker.update_with_detections(raw_detections)
+            if pred_recording_enabled and pred_store is not None:
+                try:
+                    try:
+                        from src.engine.gt_store import DetectionRecord  # type: ignore
+                    except ModuleNotFoundError:
+                        from scripts.gt_store import DetectionRecord  # type: ignore
+
+                    frame_num = _frame_count + 1  # same alignment caveat: use file-replay, not live RTSP
+                    scale, pad_x, pad_y, _, _ = letterbox_params
+                    if len(detections) > 0:
+                        native_xyxy = detections.xyxy.astype(float).copy()
+                        native_xyxy[:, [0, 2]] = (native_xyxy[:, [0, 2]] - pad_x) / scale
+                        native_xyxy[:, [1, 3]] = (native_xyxy[:, [1, 3]] - pad_y) / scale
+                    else:
+                        native_xyxy = detections.xyxy
+
+                    image_id = pred_store.insert_image(
+                        video_path="clip.mp4",  # cosmetic, just match your GT --video name
+                        frame_num=frame_num, width=settings.NATIVE_WIDTH, height=settings.NATIVE_HEIGHT,
+                    )
+                    pred_store.ensure_category(settings.PERSON_CLASS_ID, "person")
+                    pred_store.insert_annotations(image_id, settings.NATIVE_WIDTH, settings.NATIVE_HEIGHT, [
+                        DetectionRecord(
+                            category_id=int(detections.class_id[i]),
+                            bbox_xyxy=tuple(native_xyxy[i]),
+                            score=float(detections.confidence[i]) if detections.confidence is not None else None,
+                            extra={"tracker_id": int(detections.tracker_id[i])} if detections.tracker_id is not None else {},
+                        ) for i in range(len(detections))
+                    ])
+                except Exception as e:
+                    logger.warning(f"[PRED RECORD] write failed, disabling: {e}")
+                    pred_recording_enabled = False
+            _last_valid_detections = detections
+            run_embedding = len(detections) > 0
 
         # Free the slot ONLY if it was a real frame — both frame and
         # native_frame have already been copied out above, so it's safe to
@@ -1291,53 +1575,152 @@ def embedder_worker(
         # frame, so their coordinates need scaling to line up with
         # native_frame (display resolution) for drawing.
         render_frame = native_frame
-        if (frame_shape[0], frame_shape[1]) != (display_shape[0], display_shape[1]):
-            render_scale = (
-                display_shape[1] / frame_shape[1],
-                display_shape[0] / frame_shape[0],
-            )
-        else:
-            render_scale = (1.0, 1.0)
-
         # Extract crops for embedding (before calling process_frame)
         precomputed_embeddings = None
         precomputed_crop_meta = None
+
+        # ── Track-before-match gating (Step 3) ──
+        # Real CCTV systems treat the tracker ID as the identity WITHIN a
+        # camera and only re-run Re-ID when a track is NEW or its binding is
+        # stale. Re-embedding a bound track every frame wastes OSNet cycles
+        # AND lets pose jitter churn bindings. Policy:
+        #   - unbound tracker (never matched)        → embed every frame
+        #   - bound tracker, <REEMBED_INTERVAL since → SKIP embedding this frame
+        #   - bound tracker, interval elapsed        → re-embed (gallery refresh)
+        _now_gate = time.time()
+        _gated_detections = []
+        for det in detections:
+            _det_box, _dm, _dc, _cls, _tid, _data = det
+            if _tid is None:
+                continue
+            _last = _reembed_last.get(_tid, 0.0)
+            if _tid in track_to_customer and (_now_gate - _last) < REEMBED_INTERVAL:
+                continue  # bound and fresh — skip re-embedding
+            _gated_detections.append(det)
+            _reembed_last[_tid] = _now_gate
+
         if run_embedding and embed_input_queue is not None and embed_output_queue is not None:
             crops_onnx = []
             crop_meta_list = []
-            for det in detections:
+            for det in _gated_detections:
                 det_box, det_mask, det_conf, class_id, tracker_id, data = det
-                if tracker_id is None:
-                    continue
                 input_tensor, crop_box, center_point, bbox_w, bbox_h, crop_flag = preprocess_crop(
                     frame, det_box,
                     model_input_size=(256, 128),
-                    torso_ratio=1)
+                    torso_ratio=settings.TORSO_RATIO)
+                
                 if not crop_flag:
                     unique_visitors.add(tracker_id)
                     crops_onnx.append(input_tensor)
                     crop_meta_list.append((
                         crop_box, center_point, bbox_w, bbox_h,
                         int(tracker_id), det_conf))
+
+
+
+
+
+            # ── Crop dump (Step 1) — save exactly what OSNet sees ──
+            # (dump happens AFTER process_frame below, when we know which
+            #  tracker_ids got new customer bindings this frame)
             if crops_onnx:
                 logger.info(f"Shared embedder: sending {len(crops_onnx)} crops for cam {cam_id}")
                 # Send crops to shared embedding worker
                 request_id = f"emb_{cam_id}_{time.time()}"
                 try:
                     embed_input_queue.put_nowait((request_id, cam_id, crops_onnx, crop_meta_list))
-                    # Wait for embeddings from shared worker
-                    result_id, embeddings, crop_meta = embed_output_queue.get(timeout=1.0)
+                    # Wait for embeddings from shared worker.
+                    # OSNet takes 200-600ms per batch on CPU; use a generous
+                    # timeout so the model doesn't race the frame timer. A too-
+                    # short timeout silently kills identification (precomputed_
+                    # embeddings stays None → Section 4 never runs → labels
+                    # stay "identifying..." forever).
+                    result_id, embeddings, crop_meta = embed_output_queue.get(timeout=10.0)
                     if result_id == request_id:
                         precomputed_embeddings = embeddings
                         precomputed_crop_meta = crop_meta
                         logger.info(f"Shared embedder: got {len(embeddings)} embeddings back")
-                except (queue.Empty, queue.Full) as e:
-                    logger.warning(f"Shared embedder timeout/error for camera {cam_id}: {e}")
+                    else:
+                        # Stale result (belongs to an older request): drain any
+                        # additional stale entries, then treat as a miss — the
+                        # next frame will re-request fresh embeddings.
+                        logger.warning(
+                            f"Shared embedder stale result for cam {cam_id}: "
+                            f"{result_id} != {request_id}")
+                        try:
+                            while True:
+                                embed_output_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                except queue.Empty:
+                    logger.warning(f"Shared embedder TIMEOUT (2s) for camera {cam_id} — "
+                                   f"worker busy or dead")
+                except queue.Full:
+                    logger.warning(f"embed_input_queue FULL for camera {cam_id}")
+
+        # ── Line-crossing detection (Phase 2) ──
+        # Runs BEFORE process_frame so each ByteTrack trigger() sees fresh
+        # detections. For each line zone, supervision's LineZone.trigger()
+        # returns the new in/out counters since the last call — we diff the
+        # counter and write one row per crossing. The customer_id bound at
+        # crossing time is attached when Re-ID has already identified the
+        # track (NULL otherwise; the join on customer_id in analytics
+        # degrades gracefully for unidentified visitors).
+        if line_zones and len(detections) > 0:
+            for lz in line_zones:
+                try:
+                    in_count, out_count, in_dets, out_dets = lz.trigger_line(detections)
+                    # trigger_line normalizes both supervision APIs to
+                    # CUMULATIVE totals; diff against last-seen values.
+                    _prev = getattr(lz, "_prev_in", 0), getattr(lz, "_prev_out", 0)
+                    new_in  = in_count  - _prev[0]
+                    new_out = out_count - _prev[1]
+                    lz._prev_in = in_count     # type: ignore[attr-defined]
+                    lz._prev_out = out_count   # type: ignore[attr-defined]
+                    if new_in > 0 or new_out > 0:
+                        now_ts = time.time()
+                        for direction, dets_ in (("in", in_dets), ("out", out_dets)):
+                            n = len(dets_) if hasattr(dets_, "__len__") else 0
+                            # Per-crossing row; customer_id attached per crossing
+                            # detection when the track is already identified.
+                            for i in range(min(n, 10)):  # cap burst writes
+                                cid = None
+                                if hasattr(dets_, "tracker_id") and dets_.tracker_id is not None:
+                                    tid = dets_.tracker_id[i]
+                                    cid = track_to_customer.get(tid)
+                                db_queue.put(("record_crossing",
+                                              lz.zone_id, cam_id, direction, now_ts, cid))
+                        logger.debug(
+                            f"Line '{lz.name}' cam={cam_id}: +{new_in} in, +{new_out} out")
+                except Exception as e:
+                    logger.warning(f"Line zone '{lz.name}' trigger failed: {e}")
+
+        # ── Crop dump (Step 1) — AFTER process_frame so the freshly bound
+        # tracker_ids are visible in track_to_customer. Reads the function
+        # attribute set by process_frame when a tracker binds to a new customer.
+        _dump_crops(cam_id, frame, crop_meta_list, crop_dump_dir,
+                            track_to_customer, _frame_count, crop_dump_every_n,
+                            crop_dump_max, _crop_dump_counts,
+                            identity_changed=True,
+                            track_dist=True)
+        
+        # if crop_dump_enabled:
+        #     _id_changed = getattr(process_frame, "_identity_changed", set())
+        #     _tdist = getattr(process_frame, "_track_dist", {})
+        #     if crops_onnx or _id_changed:
+        #         _dump_crops(cam_id, frame, crop_meta_list, crop_dump_dir,
+        #                     track_to_customer, _frame_count, crop_dump_every_n,
+        #                     crop_dump_max, _crop_dump_counts,
+        #                     identity_changed=_id_changed,
+        #                     track_dist=_tdist)
+        #         process_frame._identity_changed = set()  # consumed
+        #     # _track_dist persists across frames — pruned inside process_frame
 
         annotated = process_frame(
             frame=frame,
             display_frame=render_frame,
-            scale=render_scale,
+            # scale=render_scale,
+            scale=render_transform,
             detections=detections,
             tracker=tracker,
             embedder_session=None,  # No local session — using shared worker
@@ -1369,6 +1752,8 @@ def embedder_worker(
             alert_limiter=alert_limiter,
             precomputed_embeddings=precomputed_embeddings,
             precomputed_crop_meta=precomputed_crop_meta,
+            queue_detectors={z.zone_id: d for z, d in queue_zones} if queue_zones else None,
+            queue_zone_names={z.zone_id: z.name for z, _ in queue_zones} if queue_zones else None,
         )
 
         # annotated is already at display resolution — process_frame drew
@@ -1383,6 +1768,11 @@ def embedder_worker(
 
         # Periodic zone reload (every 30 seconds)
         _frame_count += 1
+        ssspath = os.path.join(crop_dump_dir,'cam3', f"{_frame_count}.jpg")
+        cv2.imwrite(ssspath, annotated)
+        
+        
+        
         if _frame_count % 300 == 0:  # ~300 frames at 10fps = 30 seconds
             now = time.time()
             if now - last_zone_reload > ZONE_RELOAD_INTERVAL:
@@ -1413,6 +1803,11 @@ def embedder_worker(
                 except Exception as e:
                     logger.error(f"Zone reload failed for camera {cam_id}: {e}")
                 last_zone_reload = now
+
+    if pred_store is not None:
+        pred_store.commit()
+        pred_store.export_coco_json(f"comparison_outputs/pred_cam_{cam_id}.json")
+        pred_store.close()
 
     input_shm.close()
     native_shm.close()

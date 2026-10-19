@@ -243,6 +243,49 @@ def _download_ultralytics(model_id: str, target_onnx_path: str) -> str:
         ) from e
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Re-ID feature extractor (Step 2) — TorchReID Model Zoo weights
+#
+# CRITICAL CONTEXT: the previous default (osnet_x1_0_imagenet.onnx) was
+# ImageNet-pretrained — it had NEVER seen a person, so its "embeddings" were
+# generic image features and same-person distance after a pose change
+# (bending, turning) exceeded REID_THRESHOLD. That is the root cause of
+# "ID changes when she picks something up".
+#
+# The models below are the SAME OSNet architectures but trained on PERSON
+# ReID datasets (Market-1501 / MSMT17 / DukeMTMC). Drop-in file replacement;
+# the embedding space becomes person-discriminative (same person ~0.2-0.4
+# across pose changes, different persons >0.6).
+#
+# The official weights live on Google Drive (see TorchReID MODEL_ZOO.html).
+# gdown can fetch them; if that fails (quota/VPN), download manually and put
+# the file at models/osnet/<name>.onnx — the resolver picks it up.
+# ─────────────────────────────────────────────────────────────────────────────
+
+REID_MODEL_PATH = os.path.join(settings.BASE_DIR, "models", "osnet", "osnet_ain_x1_0.onnx")
+
+def _resolve_reid_model_path() -> str:
+    """
+    The ReID ONNX model is baked into the image at build time (see Dockerfile).
+    No runtime download, no fallback search — just verify it's there and isn't
+    the known-bad ImageNet model, in case someone bind-mounts over it later.
+    """
+    if not os.path.isfile(REID_MODEL_PATH):
+        raise ModelDownloadError(
+            f"Expected ReID model at {REID_MODEL_PATH} but it's missing. "
+            "It should have been baked into the image — check the Dockerfile "
+            "COPY/ADD step.",
+            context={"expected_path": REID_MODEL_PATH},
+        )
+    if "imagenet" in os.path.basename(REID_MODEL_PATH).lower():
+        raise ModelDownloadError(
+            f"Refusing {REID_MODEL_PATH!r}: this is the ImageNet-pretrained OSNet "
+            "that never saw a person — root cause of the earlier Customer-ID churn.",
+            context={"blocked_model": REID_MODEL_PATH},
+        )
+    logger.info(f"Using baked-in ReID ONNX: {REID_MODEL_PATH}")
+    return REID_MODEL_PATH
+
 def _download_yolox_github(url: str, destination: str, timeout: int = 60) -> str:
     """
     Download a YOLOX ONNX file from its GitHub releases page.

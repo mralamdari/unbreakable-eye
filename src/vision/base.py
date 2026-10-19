@@ -51,3 +51,11 @@ class BaseDetector(abc.ABC):
             List of sv.Detections, one per input frame, in the same order
         """
         return [self.predict(frame) for frame in frames]
+
+    def close(self) -> None:
+        """Release model resources (sessions, handles). Default: no-op."""
+        return None
+
+    @property
+    def name(self) -> str:
+        return self.__class__.__name__

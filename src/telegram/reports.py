@@ -63,6 +63,113 @@ def _format_multi_camera_report(summary: dict, period: str = "Daily") -> str:
     return "\n".join(lines)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 1-4 — Shopkeeper analytics sections appended to daily reports
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _format_loyalty_section(loyalty: dict) -> list[str]:
+    """Loyalty KPI block for the daily report."""
+    if not loyalty or not loyalty.get("unique_customers"):
+        return []
+    return [
+        "*Customer Loyalty (30d)*",
+        f"\u2022 Unique customers: *{loyalty['unique_customers']}*",
+        f"\u2022 Returned: *{loyalty['return_visitors']}* "
+        f"({loyalty.get('retention_rate', 0):.0%} retention)",
+        f"\u2022 Avg visits per returner: *{loyalty.get('avg_visits_returners', 0)}*",
+        "",
+    ]
+
+
+def _format_vip_section(vips: list) -> list[str]:
+    """Top returning customers block."""
+    if not vips:
+        return []
+    lines = ["*Top Returning Customers*"]
+    for v in vips[:5]:
+        lines.append(f"\u2022 Customer #{v['customer_id']}: "
+                     f"*{v['total_visits']}* visits")
+    lines.append("")
+    return lines
+
+
+def _format_traffic_section(traffic: dict) -> list[str]:
+    """Entry/exit + conversion block (Phase 2). Empty when no line zones."""
+    if not traffic or not traffic.get("entries"):
+        return []
+    lines = [
+        "*Door Traffic*",
+        f"\u2022 Entered: *{traffic['entries']}* | Exited: *{traffic['exits']}* "
+        f"| In store (net): *{traffic['net']}*",
+    ]
+    conv = traffic.get("conversion")
+    if conv and conv.get("entered_identified"):
+        lines.append(f"\u2022 Reached checkout: *{conv['reached_checkout']}*/"
+                     f"{conv['entered_identified']} "
+                     f"({conv['conversion_rate']:.0%} conversion)")
+    lines.append("")
+    return lines
+
+
+def _format_visit_section(visits: dict) -> list[str]:
+    """Visit quality block (Phase 3)."""
+    if not visits or not visits.get("total_visits"):
+        return []
+    return [
+        "*Visit Quality*",
+        f"\u2022 Total visits: *{visits['total_visits']}*",
+        f"\u2022 Avg duration: *{_fmt_dwell(visits.get('avg_duration', 0))}*",
+        f"\u2022 Walk-outs (<30s): *{visits.get('bounce_rate', 0):.0%}*",
+        "",
+    ]
+
+
+def enrich_report_with_shopkeeper_analytics(
+    report_text: str,
+    user_id: int,
+) -> str:
+    """
+    Post-process a base report: append loyalty / VIP / traffic / visit-quality
+    sections computed from the live database. Failures degrade gracefully —
+    the base report is returned unchanged if anything throws.
+    """
+    try:
+        from src.core.database import (
+            get_connection,
+            get_loyalty_metrics,
+            get_vip_customers,
+            get_entry_exit_counts,
+            get_conversion_funnel,
+            get_visit_stats,
+        )
+        extra: list[str] = []
+        with get_connection() as conn:
+            loyalty = get_loyalty_metrics(conn, user_id, days=30)
+            extra.extend(_format_loyalty_section(loyalty))
+
+            vips = get_vip_customers(conn, user_id, limit=5, days=90)
+            extra.extend(_format_vip_section(vips))
+
+            traffic = get_entry_exit_counts(conn, user_id, days=1)
+            if traffic.get("entries"):
+                traffic["conversion"] = get_conversion_funnel(conn, user_id, days=1)
+            extra.extend(_format_traffic_section(traffic))
+
+            visits = get_visit_stats(conn, user_id, days=7)
+            extra.extend(_format_visit_section(visits))
+
+        if not extra:
+            return report_text
+        return report_text.replace(
+            "_Powered by Unbreakable Eye_",
+            "\n".join(extra) + "_Powered by Unbreakable Eye_",
+        )
+    except Exception as e:
+        from loguru import logger
+        logger.warning(f"report enrichment failed: {e}")
+        return report_text
+
+
 def format_daily_report(summary: dict) -> str:
     """Format daily summary report as Telegram message."""
     if "cameras" in summary:

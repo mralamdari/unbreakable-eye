@@ -120,3 +120,29 @@ class HeatmapAccumulator:
         self.heatmap.fill(0)
         self.total_weight = 0.0
         self.last_decay_time = time.time()
+
+    # ─────────────────────────────────────────────────────────────────────
+    # Phase 4 — Daily heatmap snapshot (for the shopkeeper's daily report)
+    # ─────────────────────────────────────────────────────────────────────
+
+    def snapshot_png(self, path: str) -> bool:
+        """
+        Write the current heatmap as a standalone colored PNG (not an overlay).
+        Returns True on success. Called by the daily report scheduler.
+        """
+        try:
+            import os
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            heatmap_uint8 = self.get_heatmap()
+            if heatmap_uint8.max() == 0:
+                # Still write an (almost) black image so the report shows
+                # "no traffic" rather than a missing file.
+                heatmap_uint8 = np.zeros((self.height, self.width), dtype=np.uint8)
+            colored = cv2.applyColorMap(heatmap_uint8, cv2.COLORMAP_JET)
+            colored = cv2.GaussianBlur(colored, (15, 15), 0)
+            cv2.imwrite(path, colored)
+            return True
+        except Exception as e:
+            from loguru import logger
+            logger.warning(f"heatmap snapshot failed for {path}: {e}")
+            return False

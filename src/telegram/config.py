@@ -43,6 +43,11 @@ class TelegramConfig:
     heatmap_width: int = 640
     heatmap_height: int = 480
 
+    # Report enrichment — which dashboard user_id the report belongs to.
+    # Single-tenant default: the first user with cameras. Override for
+    # multi-user installs.
+    report_user_id: int = 1
+
     @classmethod
     def from_env(cls) -> "TelegramConfig":
         return cls(
@@ -63,6 +68,7 @@ class TelegramConfig:
             alert_camera_offline_seconds=int(os.getenv("TELEGRAM_ALERT_CAMERA_OFFLINE_SECONDS", "30")),
             heatmap_width=int(os.getenv("TELEGRAM_HEATMAP_WIDTH", "640")),
             heatmap_height=int(os.getenv("TELEGRAM_HEATMAP_HEIGHT", "480")),
+            report_user_id=int(os.getenv("TELEGRAM_REPORT_USER_ID", "1")),
         )
 
 

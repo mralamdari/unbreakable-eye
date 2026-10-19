@@ -99,6 +99,7 @@ class YOLOXDetector(BaseDetector):
             self.input_h = int(shape[2]) if isinstance(shape[2], int) else 640
             self.input_w = int(shape[3]) if isinstance(shape[3], int) else 640
             self.input_size = (self.input_h, self.input_w)
+            self._grid_cache: tuple[np.ndarray, np.ndarray] | None = None
 
             logger.info(
                 f"YOLOX ready | input={self.input_h}x{self.input_w} "
@@ -171,17 +172,21 @@ class YOLOXDetector(BaseDetector):
         Returns:
             (N, 5+num_classes) float32 with xy decoded to absolute canvas pixels.
         """
-        grids, strides_exp = [], []
-        for stride in ([8, 16, 32]):
-            hs = self.input_h // stride
-            ws = self.input_w // stride
-            xv, yv = np.meshgrid(np.arange(ws), np.arange(hs))
-            grid   = np.stack((xv, yv), axis=2).reshape(1, -1, 2)
-            grids.append(grid)
-            strides_exp.append(np.full((*grid.shape[:2], 1), stride))
+        if self._grid_cache is None:
+            grids, strides_exp = [], []
+            for stride in ([8, 16, 32]):
+                hs = self.input_h // stride
+                ws = self.input_w // stride
+                xv, yv = np.meshgrid(np.arange(ws), np.arange(hs))
+                grid   = np.stack((xv, yv), axis=2).reshape(1, -1, 2)
+                grids.append(grid)
+                strides_exp.append(np.full((*grid.shape[:2], 1), stride))
 
-        grids       = np.concatenate(grids, axis=1)
-        strides_exp = np.concatenate(strides_exp, axis=1)
+            self._grid_cache = (
+                np.concatenate(grids, axis=1),
+                np.concatenate(strides_exp, axis=1),
+            )
+        grids, strides_exp = self._grid_cache
 
         out = outputs.copy()
         out[..., :2] = (out[..., :2] + grids) * strides_exp   # cx, cy
@@ -249,3 +254,47 @@ class YOLOXDetector(BaseDetector):
                 "YOLOX inference failed",
                 context={"frame_shape": list(frame.shape), "error": str(e)},
             ) from e
+
+    def predict_batch(self, frames: list[np.ndarray]) -> list[sv.Detections]:
+        """Batched YOLOX inference — single ONNX session.run for all frames."""
+        if not frames:
+            return []
+        try:
+            blobs, ratios = [], []
+            for f in frames:
+                blob, ratio = self.preprocess(f)
+                blobs.append(blob[0])  # strip batch dim -> (3,H,W)
+                ratios.append(ratio)
+            batch = np.stack(blobs, axis=0).astype(np.float32)
+            raw = self.session.run(None, {self.input_name: batch})[0]  # (B,N,5+C)
+            out: list[sv.Detections] = []
+            for i, frame in enumerate(frames):
+                predictions = self._decode_outputs(raw[i : i + 1])
+                boxes = predictions[:, :4]
+                scores = predictions[:, 4:5] * predictions[:, 5:]
+                boxes_xyxy = np.stack([
+                    boxes[:, 0] - boxes[:, 2] / 2,
+                    boxes[:, 1] - boxes[:, 3] / 2,
+                    boxes[:, 0] + boxes[:, 2] / 2,
+                    boxes[:, 1] + boxes[:, 3] / 2,
+                ], axis=1) / ratios[i]
+                dets = _multiclass_nms_class_agnostic(
+                    boxes_xyxy, scores,
+                    nms_thresh=self.nms_thresh, score_thresh=self.conf_thresh,
+                )
+                if dets is None:
+                    out.append(sv.Detections.empty())
+                else:
+                    out.append(sv.Detections(
+                        xyxy=dets[:, :4].astype(np.float32),
+                        confidence=dets[:, 4].astype(np.float32),
+                        class_id=dets[:, 5].astype(int),
+                    ))
+            return out
+        except Exception:
+            # Fall back to per-frame predict (preserves error semantics)
+            return [self.predict(f) for f in frames]
+
+    def close(self) -> None:
+        self.session = None  # type: ignore[assignment]
+        self._grid_cache = None

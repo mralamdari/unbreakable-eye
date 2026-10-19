@@ -9,7 +9,7 @@ services:
   fastapi:
     build:
       context: .
-      dockerfile: infra/docker/Dockerfile.gpu
+      dockerfile: Dockerfile.gpu
     deploy:
       resources:
         reservations:

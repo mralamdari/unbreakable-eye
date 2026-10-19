@@ -40,6 +40,8 @@ services:
       - ./data:/app/data
       - ./models:/app/models
       - ./logs:/app/logs
+      # NOTE: ./src live-mount removed from production (was masking the
+      # baked image + leaking dev code). Use docker-compose.dev.yml for that.
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 15s

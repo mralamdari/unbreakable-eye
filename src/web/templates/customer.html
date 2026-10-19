@@ -1,0 +1,116 @@
+<!-- templates/customer.html — Customer 360 view -->
+{% extends "base.html" %}
+{% block content %}
+<h2>Customer <span class="customer-chip">#{{ customer_id }}</span></h2>
+<p class="muted" id="status">Loading…</p>
+
+<div class="kpi-row" id="kpis" style="display:none">
+  <div class="kpi-card">
+    <div class="kpi-value" id="kpi-visits">--</div>
+    <div class="kpi-label">Total Visits</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value" id="kpi-lifetime">--</div>
+    <div class="kpi-label">Known For</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value" id="kpi-cameras">--</div>
+    <div class="kpi-label">Cameras Seen On</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value" id="kpi-lastseen">--</div>
+    <div class="kpi-label">Last Seen</div>
+  </div>
+</div>
+
+<div class="dashboard-grid">
+  <div class="card">
+    <h3>Cameras</h3>
+    <div id="cameras-list"><p class="muted">—</p></div>
+  </div>
+
+  <div class="card">
+    <h3>Recent Sessions</h3>
+    <p class="muted" style="margin-top:0">Each row is a single visit (gap &gt; 10min = new visit)</p>
+    <div id="sessions-list"><p class="muted">—</p></div>
+  </div>
+</div>
+
+<p style="margin-top:24px"><a class="vip-link" href="/analysis">← Back to dashboard</a></p>
+
+<script>
+function fmtAgo(epochSec) {
+  if (!epochSec) return '—';
+  const s = Math.floor(Date.now() / 1000 - epochSec);
+  if (s < 60)   return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s/60)}m ago`;
+  if (s < 86400) return `${Math.floor(s/3600)}h ago`;
+  return `${Math.floor(s/86400)}d ago`;
+}
+function fmtDuration(sec) {
+  if (!sec || sec < 0) return '—';
+  if (sec < 60)   return `${Math.round(sec)}s`;
+  if (sec < 3600) return `${Math.round(sec/60)}m`;
+  return `${(sec/3600).toFixed(1)}h`;
+}
+function fmtDate(epochSec) {
+  if (!epochSec) return '—';
+  return new Date(epochSec * 1000).toLocaleString();
+}
+
+async function load() {
+  const status = document.getElementById('status');
+  try {
+    const r = await fetch(`/api/analysis/customer/${encodeURIComponent({{ customer_id }})}`);
+    if (r.status === 404) {
+      status.textContent = 'Customer not found in your account.';
+      return;
+    }
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+
+    document.getElementById('kpis').style.display = '';
+    status.textContent = `First seen ${fmtDate(data.first_seen)} · last seen ${fmtAgo(data.last_seen)}`;
+
+    document.getElementById('kpi-visits').textContent   = data.total_visits ?? 0;
+    document.getElementById('kpi-lifetime').textContent = fmtDuration(data.lifetime_seconds);
+    document.getElementById('kpi-cameras').textContent  = data.cameras?.length ?? 0;
+    document.getElementById('kpi-lastseen').textContent = fmtAgo(data.last_seen);
+
+    const camsEl = document.getElementById('cameras-list');
+    if (!data.cameras || !data.cameras.length) {
+      camsEl.innerHTML = '<p class="muted">—</p>';
+    } else {
+      camsEl.innerHTML = `<table class="vip-table">
+        <thead><tr><th>Camera</th><th>First</th><th>Last</th><th>Exemplars</th></tr></thead>
+        <tbody>${data.cameras.map(c => `
+          <tr>
+            <td>${c.name}</td>
+            <td>${fmtAgo(c.first_on_cam)}</td>
+            <td>${fmtAgo(c.last_on_cam)}</td>
+            <td>${c.n_embeddings}</td>
+          </tr>`).join('')}</tbody></table>`;
+    }
+
+    const sessEl = document.getElementById('sessions-list');
+    if (!data.recent_sessions || !data.recent_sessions.length) {
+      sessEl.innerHTML = '<p class="muted">No sessions recorded yet.</p>';
+    } else {
+      sessEl.innerHTML = `<table class="vip-table">
+        <thead><tr><th>Start</th><th>Duration</th><th>Frames</th><th>Camera</th></tr></thead>
+        <tbody>${data.recent_sessions.map(s => `
+          <tr>
+            <td>${fmtDate(s.start)}</td>
+            <td>${fmtDuration(s.end - s.start)}</td>
+            <td>${s.frames}</td>
+            <td>cam ${s.camera_id}</td>
+          </tr>`).join('')}</tbody></table>`;
+    }
+  } catch (e) {
+    status.textContent = 'Failed to load: ' + e.message;
+  }
+}
+
+load();
+</script>
+{% endblock %}

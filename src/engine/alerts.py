@@ -11,15 +11,20 @@ from loguru import logger
 
 
 class AlertRateLimiter:
-    """Rate-limits alerts to prevent spam — max 1 alert per (type, camera) per cooldown."""
+    """Rate-limits alerts to prevent spam — max 1 alert per key per cooldown."""
 
-    def __init__(self, cooldown_seconds=300):
+    def __init__(self, cooldown_seconds=300, max_keys: int = 10000):
         self.cooldown = cooldown_seconds
-        self._last_alerts = {}  # (type, cam_id) -> timestamp
+        self.max_keys = max_keys
+        self._last_alerts: dict[tuple, float] = {}  # (type, cam_id[, tracker]) -> timestamp
 
-    def should_alert(self, alert_type, cam_id):
-        key = (alert_type, cam_id)
+    def should_alert(self, alert_type, cam_id, tracker_id=None):
+        key = (alert_type, cam_id) if tracker_id is None else (alert_type, cam_id, tracker_id)
         now = time.time()
+        # Opportunistic prune to bound memory (1% sample to keep hot path cheap)
+        if len(self._last_alerts) > self.max_keys:
+            cutoff = now - self.cooldown
+            self._last_alerts = {k: v for k, v in self._last_alerts.items() if v > cutoff}
         last = self._last_alerts.get(key, 0)
         if now - last >= self.cooldown:
             self._last_alerts[key] = now
@@ -41,15 +46,15 @@ def _emit(alert_queue, alert_type, severity, message, cam_id, extra=None):
         alert.update(extra)
     try:
         alert_queue.put_nowait(alert)
-        logger.debug(f"{alert_type} alert added to queue (size: {alert_queue.qsize()})")
+        logger.debug(f"{alert_type} alert queued for cam {cam_id}")
     except queue.Full:
         logger.warning(f"Alert queue full — dropping {alert_type} alert")
 
 
 def emit_loitering_alert(alert_queue, cam_id, tracker_id, customer_id,
                          duration_seconds, limiter):
-    """Emit loitering alert if rate limit allows."""
-    if not limiter.should_alert("loitering", cam_id):
+    """Emit loitering alert if rate limit allows (per-tracker key)."""
+    if not limiter.should_alert("loitering", cam_id, tracker_id):
         return
 
     msg = (f"Person loitering for {duration_seconds:.0f}s in CAM {cam_id}"
@@ -112,3 +117,57 @@ def emit_inactivity_alert(alert_queue, cam_id, inactive_minutes, limiter):
     logger.info(f"Emitting inactivity alert: {msg}")
     _emit(alert_queue, "inactivity", "WARNING", msg, cam_id,
           {"inactive_minutes": inactive_minutes})
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 4 — Queue detection
+# ─────────────────────────────────────────────────────────────────────────────
+
+class QueueDetector:
+    """
+    Detects queues in a zone: >N people present continuously for >T seconds.
+
+    Works per camera + zone. Feed it the set of tracker_ids inside a
+    queue-kind zone each frame; it tracks how long the population has been
+    above the threshold and emits an alert once (per cooldown window).
+
+    Stateless helper — instantiate one per (camera, zone) in embedder_worker.
+    """
+
+    def __init__(self, threshold: int = 3, sustained_sec: float = 60.0,
+                 cooldown_sec: float = 600.0):
+        self.threshold = threshold
+        self.sustained_sec = sustained_sec
+        self.cooldown_sec = cooldown_sec
+        self._above_since: float | None = None
+        self._last_alert: float = 0.0
+
+    def update(self, people_in_zone: int, now: float) -> bool:
+        """
+        Feed the current count. Returns True exactly once when a queue
+        condition starts (subject to cooldown). Call every frame.
+        """
+        if people_in_zone >= self.threshold:
+            if self._above_since is None:
+                self._above_since = now
+            elif (now - self._above_since >= self.sustained_sec
+                  and now - self._last_alert >= self.cooldown_sec):
+                self._last_alert = now
+                return True
+        else:
+            self._above_since = None
+        return False
+
+
+def emit_queue_alert(alert_queue, cam_id, zone_name, people_count,
+                     sustained_sec, limiter):
+    """Emit queue alert when a queue persists in a zone."""
+    if not limiter.should_alert("queue", cam_id):
+        return
+
+    msg = (f"CAM {cam_id}: queue detected in '{zone_name}' — "
+           f"{people_count} people waiting for {sustained_sec:.0f}s+")
+    logger.info(f"Emitting queue alert: {msg}")
+    _emit(alert_queue, "queue", "WARNING", msg, cam_id,
+          {"zone_name": zone_name, "people_count": people_count,
+           "sustained_seconds": sustained_sec})

@@ -323,9 +323,13 @@ print(2020202020, model_local_path)
 #         nms_thresh=nms_thres,
 #         class_agnostic=settings.CLASS_AGNOSTIC)
 
-model = HFTransformerDetector(
+from src.vision.detectors.yolox import YOLOXDetector
+
+model = YOLOXDetector(
         model_path=model_local_path, 
-        conf_thresh=conf
+        conf_thresh=conf,
+        nms_thresh=nms_thres,
+        class_agnostic=settings.CLASS_AGNOSTIC
     )
 
 # model =  OpenVinoDetector(

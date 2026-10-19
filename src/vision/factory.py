@@ -23,6 +23,45 @@ from src.vision.detectors.ultralytics_yolo import UltralyticsDetector
 from src.vision.detectors.ultralytics_yolo_onnx import UltralyticsONNXDetector
 
 
+# Registry: MODEL_ARCH value -> builder callable. Avoids if/elif chain drift
+# and makes `SUPPORTED_ARCHS` introspectable for tests / /metrics.
+# All builders share one signature: (model_path, conf, device, **kw)
+# where kw carries iou_thres / nms_thres / class_agnostic.
+def _build_yolox(model_path: str, conf: float, device: str, **kw) -> BaseDetector:
+    return YOLOXDetector(
+        model_path=model_path, conf_thresh=conf,
+        nms_thresh=kw.get("nms_thres", 0.45),
+        class_agnostic=kw.get("class_agnostic", True),
+    )
+
+
+def _build_hf(model_name: str, input_dim: tuple[int, int] | None = None):
+    def _fn(model_path: str, conf: float, device: str, **kw) -> BaseDetector:
+        from src.core.config import settings as _s
+        dim = input_dim or (_s.HF_INPUT_SIZE, _s.HF_INPUT_SIZE)
+        return HFTransformerDetector(
+            model_path=model_path, model_name=model_name,
+            input_dim=dim, conf_thresh=conf, device=device,
+        )
+    return _fn
+
+
+DETECTOR_REGISTRY: dict[str, object] = {
+    ModelType.YOLOX.value: _build_yolox,
+    ModelType.DFINE.value: _build_hf("dfine"),
+    ModelType.RFDETR.value: _build_hf("rfdetr"),
+    ModelType.OPENVINO.value: lambda model_path, conf, device, **kw: OpenVinoDetector(
+        model_path=model_path, conf_thresh=conf, device=device.upper()),
+    ModelType.ULTRALYTICS.value: lambda model_path, conf, device, **kw: UltralyticsDetector(
+        model_path=model_path, conf_thresh=conf, device=device),
+    ModelType.YOLO_ONNX.value: lambda model_path, conf, device, **kw: UltralyticsONNXDetector(
+        model_path=model_path, conf_thresh=conf,
+        iou_thres=kw.get("iou_thres", 0.45), device=device),
+}
+
+SUPPORTED_ARCHS: list[str] = sorted(DETECTOR_REGISTRY.keys())
+
+
 def get_detector() -> BaseDetector:
     """
     Build and return the detector configured via settings.MODEL_ARCH.
@@ -37,6 +76,7 @@ def get_detector() -> BaseDetector:
         ModelResolutionError: Model resolution failed for any other reason
     """
     arch = settings.MODEL_ARCH
+    arch_key = arch.value if isinstance(arch, ModelType) else str(arch)
     conf = settings.CONF_THRESHOLD
     device = settings.DEVICE.value
     iou_thres = settings.IOU_THRES
@@ -44,7 +84,7 @@ def get_detector() -> BaseDetector:
 
     try:
         model_path = resolve_model_path()
-        logger.info(f"Resolved model path: {model_path} (arch={arch.value})")
+        logger.info(f"Resolved model path: {model_path} (arch={arch_key})")
     except (ModelConfigError, ModelDownloadError, ModelResolutionError) as e:
         logger.critical(f"FATAL MODEL CONFIG ERROR: {e}")
         raise
@@ -52,57 +92,23 @@ def get_detector() -> BaseDetector:
         logger.critical(f"FATAL: Unexpected error resolving model path: {e}")
         raise ModelResolutionError("Unexpected error during model resolution") from e
 
-    if arch == ModelType.YOLOX:
-        return YOLOXDetector(
-            model_path=model_path,
-            conf_thresh=conf,
-            nms_thresh=nms_thres,
+    builder = DETECTOR_REGISTRY.get(arch_key)
+    if builder is None:
+        raise ModelConfigError(
+            f"Unknown or unsupported MODEL_ARCH: '{arch_key}'. "
+            f"Supported values: {SUPPORTED_ARCHS}",
+            context={"model_arch": arch_key},
+        )
+    try:
+        return builder(  # type: ignore[operator]
+            model_path, conf, device,
+            iou_thres=iou_thres, nms_thres=nms_thres,
             class_agnostic=settings.CLASS_AGNOSTIC,
         )
-
-    elif arch == ModelType.DFINE:
-        return HFTransformerDetector(
-            model_path=model_path,
-            model_name='dfine',
-            input_dim=(640, 640),
-            conf_thresh=conf,
-            device=device,
-        )
-
-    elif arch == ModelType.RFDETR:
-        return HFTransformerDetector(
-            model_path=model_path,
-            model_name='rfdetr',
-            input_dim=(640, 640),
-            conf_thresh=conf,
-            device=device,
-        )
-
-    elif arch == ModelType.OPENVINO:
-        return OpenVinoDetector(
-            model_path=model_path,
-            conf_thresh=conf,
-            device=device.upper(),
-        )
-
-    elif arch == ModelType.ULTRALYTICS:
-        return UltralyticsDetector(
-            model_path=model_path,
-            conf_thresh=conf,
-            device=device,
-        )
-
-    elif arch == ModelType.YOLO_ONNX:
-        return UltralyticsONNXDetector(
-            model_path=model_path,
-            conf_thresh=conf,
-            iou_thres=iou_thres,
-            device=device,
-        )
-
-    else:
+    except (ModelConfigError, ModelDownloadError, ModelResolutionError):
+        raise
+    except Exception as e:
         raise ModelConfigError(
-            f"Unknown or unsupported MODEL_ARCH: '{arch}'. "
-            f"Supported values: {[m.value for m in ModelType]}",
-            context={"model_arch": str(arch)}
-        )
+            f"Failed to build detector for arch '{arch_key}': {e}",
+            context={"model_arch": arch_key},
+        ) from e

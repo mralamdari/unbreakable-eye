@@ -9,14 +9,17 @@ models/
 # Data — mounted as a volume at runtime
 data/
 
-# Python cache
+# Python cache (at any depth — src/.mypy_cache was 76MB in the image)
 __pycache__/
 **/__pycache__/
 *.py[cod]
 *.pyo
 .pytest_cache/
+**/.pytest_cache/
 .mypy_cache/
+**/.mypy_cache/
 .ruff_cache/
+**/.ruff_cache/
 
 # Development artifacts
 .git/

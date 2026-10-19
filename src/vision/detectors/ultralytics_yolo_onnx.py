@@ -75,8 +75,8 @@ class UltralyticsONNXDetector(BaseDetector):
             # Letterbox: preserve aspect ratio, pad to target size
             img_padded, (top_pad, left_pad) = letterbox(
                 image,
-                self.input_size[0],  # target_h = 512
-                self.input_size[1],  # target_w = 512
+                self.input_size[0],  # target_h
+                self.input_size[1],  # target_w
                 pad_value=114  # YOLO uses gray padding
             )
 

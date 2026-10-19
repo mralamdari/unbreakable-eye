@@ -1,37 +1,59 @@
 <!-- templates/analysis.html -->
 {% extends "base.html" %}
 {% block content %}
-<h2>Analytics Dashboard</h2>
+<h2>Shop Analytics <span class="muted" style="font-size:0.6em;font-weight:400">— last 30 days</span></h2>
 
-<!-- KPI Cards Row -->
-<div class="kpi-row">
-  <div class="kpi-card">
-    <div class="kpi-value" id="total-customers">--</div>
-    <div class="kpi-label">Total Visitors</div>
+<!-- Live state strip — refreshes every 10s -->
+<div class="kpi-row live-strip">
+  <div class="kpi-card live">
+    <div class="kpi-value" id="kpi-tracked-now">--</div>
+    <div class="kpi-label">In Store Now</div>
+    <div class="kpi-sub" id="kpi-identified-now">--</div>
+  </div>
+  <div class="kpi-card live">
+    <div class="kpi-value" id="kpi-customers-today">--</div>
+    <div class="kpi-label">Distinct Today</div>
   </div>
   <div class="kpi-card">
-    <div class="kpi-value" id="active-now">--</div>
-    <div class="kpi-label">Currently In Store</div>
+    <div class="kpi-value" id="kpi-unique">--</div>
+    <div class="kpi-label">Unique Customers (30d)</div>
   </div>
   <div class="kpi-card">
-    <div class="kpi-value" id="total-detections">--</div>
+    <div class="kpi-value" id="kpi-retention">--</div>
+    <div class="kpi-label">Return Rate</div>
+    <div class="kpi-sub" id="kpi-returners">--</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value" id="kpi-avg-visits">--</div>
+    <div class="kpi-label">Avg Visits / Returner</div>
+    <div class="kpi-sub" id="kpi-avg-days">--</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-value" id="kpi-total-detections">--</div>
     <div class="kpi-label">Total Detections</div>
-  </div>
-  <div class="kpi-card">
-    <div class="kpi-value" id="avg-dwell">--</div>
-    <div class="kpi-label">Avg Dwell Time</div>
   </div>
 </div>
 
-<!-- Footfall Chart -->
-<div class="card">
-  <h3>Footfall Over Time</h3>
-  <div class="chart-controls">
-    <button class="chart-btn active" data-days="1">Today</button>
-    <button class="chart-btn" data-days="7">7 Days</button>
-    <button class="chart-btn" data-days="30">30 Days</button>
+<div class="dashboard-grid">
+  <!-- Footfall Chart -->
+  <div class="card">
+    <h3>Footfall Over Time</h3>
+    <div class="chart-controls">
+      <button class="chart-btn active" data-days="1">Today</button>
+      <button class="chart-btn" data-days="7">7 Days</button>
+      <button class="chart-btn" data-days="30">30 Days</button>
+    </div>
+    <canvas id="footfallChart" height="200"></canvas>
   </div>
-  <canvas id="footfallChart" height="200"></canvas>
+
+  <!-- Top repeat customers — the VIP list shopkeepers actually want -->
+  <div class="card">
+    <h3>Top Returning Customers</h3>
+    <p class="muted" style="margin-top:0">Ranked by visit count over the last 90 days</p>
+    <div id="vip-list">
+      <p class="muted">Loading…</p>
+    </div>
+  </div>
 </div>
 
 <!-- Zone Performance -->
@@ -42,16 +64,20 @@
   </div>
 </div>
 
-<!-- Dwell Time Distribution -->
-<div class="card">
-  <h3>Dwell Time Distribution</h3>
-  <canvas id="dwellChart" height="200"></canvas>
-</div>
+<div class="dashboard-grid">
+  <!-- Dwell Time Distribution -->
+  <div class="card">
+    <h3>Dwell Time Distribution</h3>
+    <p class="muted" style="margin-top:0">How long customers stay per zone visit</p>
+    <canvas id="dwellChart" height="200"></canvas>
+  </div>
 
-<!-- Repeat Visitors -->
-<div class="card">
-  <h3>New vs Returning Visitors</h3>
-  <canvas id="repeatChart" height="200"></canvas>
+  <!-- Repeat Visitors -->
+  <div class="card">
+    <h3>New vs Returning Visitors</h3>
+    <p class="muted" style="margin-top:0">Customer mix over the selected window</p>
+    <canvas id="repeatChart" height="200"></canvas>
+  </div>
 </div>
 
 <!-- Peak Hours Heatmap -->
@@ -65,13 +91,86 @@
 <script>
 const DAYS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
 
+// ── Live state (refresh every 10s) ──
+async function loadLiveState() {
+  try {
+    const r = await fetch('/api/analysis/live-state').then(r => r.json());
+    document.getElementById('kpi-tracked-now').textContent     = r.unique_tracked_now ?? 0;
+    document.getElementById('kpi-customers-today').textContent = r.distinct_customers_today ?? 0;
+    const identEl = document.getElementById('kpi-identified-now');
+    if (identEl) {
+      identEl.textContent = `${r.identified_now ?? 0} identified · ${r.unknown_now ?? 0} pending`;
+    }
+  } catch(e) { console.error('Live state error:', e); }
+}
+
+// ── Loyalty KPIs ──
+async function loadLoyalty() {
+  try {
+    const r = await fetch('/api/analysis/loyalty?days=30').then(r => r.json());
+    document.getElementById('kpi-unique').textContent         = r.unique_customers ?? 0;
+    const ret = r.retention_rate ?? 0;
+    document.getElementById('kpi-retention').textContent     = (ret * 100).toFixed(0) + '%';
+    document.getElementById('kpi-returners').textContent      = `${r.return_visitors ?? 0} of ${r.unique_customers ?? 0} customers returned`;
+    document.getElementById('kpi-avg-visits').textContent    = (r.avg_visits_returners ?? 0).toFixed(1);
+    const days = r.avg_days_between_visits ?? 0;
+    document.getElementById('kpi-avg-days').textContent      = days > 0 ? `every ~${Math.round(days)}d` : '—';
+  } catch(e) { console.error('Loyalty error:', e); }
+}
+
+// ── Overview (still needed for total detections) ──
 async function loadOverview() {
   try {
-    const data = await fetch('/api/analysis/overview').then(r => r.json());
-    document.getElementById('total-customers').textContent = data.total_customers || 0;
-    document.getElementById('active-now').textContent = data.active_now || 0;
-    document.getElementById('total-detections').textContent = data.total_detections || 0;
+    const r = await fetch('/api/analysis/overview').then(r => r.json());
+    document.getElementById('kpi-total-detections').textContent = r.total_detections ?? 0;
   } catch(e) { console.error('Overview error:', e); }
+}
+
+// ── VIP / repeat customer list ──
+function fmtAgo(epochSec) {
+  if (!epochSec) return '—';
+  const s = Math.floor(Date.now() / 1000 - epochSec);
+  if (s < 60)   return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s/60)}m ago`;
+  if (s < 86400) return `${Math.floor(s/3600)}h ago`;
+  return `${Math.floor(s/86400)}d ago`;
+}
+function fmtLifetime(sec) {
+  if (!sec || sec < 0) return '—';
+  const d = sec / 86400;
+  if (d < 1) {
+    const h = sec / 3600;
+    return h < 1 ? `${Math.round(sec/60)}m` : `${h.toFixed(1)}h`;
+  }
+  return `${d.toFixed(1)}d`;
+}
+
+async function loadVIPs() {
+  try {
+    const vips = await fetch('/api/analysis/vip-customers?limit=10&days=90').then(r => r.json());
+    const container = document.getElementById('vip-list');
+    if (!vips || !vips.length) {
+      container.innerHTML = '<p class="muted">No repeat customers in the last 90 days. Once regulars return, they\'ll appear here.</p>';
+      return;
+    }
+    container.innerHTML = `
+      <table class="vip-table">
+        <thead>
+          <tr><th>Customer</th><th>Visits</th><th>Cameras</th><th>Last seen</th><th>Lifetime</th><th></th></tr>
+        </thead>
+        <tbody>
+          ${vips.map(v => `
+            <tr>
+              <td><span class="customer-chip">#${v.customer_id}</span></td>
+              <td><strong>${v.total_visits}</strong></td>
+              <td>${v.cameras_seen}</td>
+              <td>${fmtAgo(v.last_seen)}</td>
+              <td>${fmtLifetime(v.lifetime_seconds)}</td>
+              <td><a class="vip-link" href="/customer/${v.customer_id}">View →</a></td>
+            </tr>`).join('')}
+        </tbody>
+      </table>`;
+  } catch(e) { console.error('VIP error:', e); }
 }
 
 let footfallChart = null;
@@ -194,12 +293,10 @@ async function loadPeakHours() {
 
     const maxVal = Math.max(...grid.flat(), 1);
     let html = '<div class="peak-grid-inner">';
-    // Header row
     html += '<div class="peak-cell peak-label"></div>';
     for (let h = 0; h < 24; h++) {
       html += `<div class="peak-cell peak-label">${h}</div>`;
     }
-    // Data rows
     for (let d = 0; d < 7; d++) {
       html += `<div class="peak-cell peak-label">${DAYS[d]}</div>`;
       for (let h = 0; h < 24; h++) {
@@ -225,25 +322,32 @@ document.querySelectorAll('.chart-btn').forEach(btn => {
 });
 
 // Load all data
+loadLiveState();
+loadLoyalty();
 loadOverview();
+loadVIPs();
 loadFootfall(7);
 loadDwell();
 loadRepeatVisitors();
 loadZoneStats();
 loadPeakHours();
 
-// Auto-refresh every 30 seconds
+// Auto-refresh the things that change over a single visit
 setInterval(() => {
-  loadOverview();
+  loadLiveState();   // every 10s — the "in store now" pulse
+  loadLoyalty();     // also a moving target
   loadZoneStats();
-}, 30000);
+}, 10000);
 </script>
 
 <style>
-  .kpi-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
-  .kpi-card { background: var(--card); border: 1px solid #222; border-radius: 10px; padding: 16px; text-align: center; }
-  .kpi-value { font-size: 2em; font-weight: 700; color: var(--accent); }
-  .kpi-label { color: var(--muted); font-size: 0.9em; margin-top: 4px; }
+  .kpi-row { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 16px; }
+  .kpi-card { background: var(--card); border: 1px solid #222; border-radius: 10px; padding: 14px; text-align: center; }
+  .kpi-card.live { border-color: var(--accent); background: linear-gradient(180deg, rgba(79,140,255,0.08), transparent); }
+  .kpi-value { font-size: 1.8em; font-weight: 700; color: var(--accent); line-height: 1.1; }
+  .kpi-label { color: var(--muted); font-size: 0.85em; margin-top: 4px; }
+  .kpi-sub { color: var(--muted); font-size: 0.72em; margin-top: 4px; }
+  .dashboard-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; margin-bottom: 16px; }
   .chart-controls { display: flex; gap: 8px; margin-bottom: 12px; }
   .chart-btn { background: transparent; border: 1px solid #333; color: var(--muted); padding: 4px 12px; border-radius: 6px; cursor: pointer; font-size: 0.85em; }
   .chart-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
@@ -254,6 +358,14 @@ setInterval(() => {
   .peak-grid-inner { display: grid; grid-template-columns: 40px repeat(24, 1fr); gap: 2px; }
   .peak-cell { height: 24px; border-radius: 3px; }
   .peak-label { display: flex; align-items: center; justify-content: center; font-size: 0.7em; color: var(--muted); }
-  @media (max-width: 800px) { .kpi-row { grid-template-columns: repeat(2, 1fr); } }
+  .vip-table { width: 100%; border-collapse: collapse; font-size: 0.9em; }
+  .vip-table th, .vip-table td { padding: 6px 8px; text-align: left; border-bottom: 1px solid #1a1a1a; }
+  .vip-table th { color: var(--muted); font-weight: 500; font-size: 0.8em; }
+  .vip-table tbody tr:hover { background: rgba(79,140,255,0.05); }
+  .customer-chip { display: inline-block; padding: 2px 8px; background: var(--accent); color: #fff; border-radius: 4px; font-weight: 600; font-size: 0.85em; }
+  .vip-link { color: var(--accent); text-decoration: none; font-size: 0.85em; }
+  .vip-link:hover { text-decoration: underline; }
+  @media (max-width: 1100px) { .kpi-row { grid-template-columns: repeat(3, 1fr); } .dashboard-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 600px)  { .kpi-row { grid-template-columns: repeat(2, 1fr); } }
 </style>
 {% endblock %}

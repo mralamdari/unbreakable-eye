@@ -1,0 +1,170 @@
+<!-- templates/chat.html — natural-language analytics -->
+{% extends "base.html" %}
+{% block content %}
+<h2>Ask about your shop <span class="muted" style="font-size:0.6em;font-weight:400">— powered by AI</span></h2>
+
+<div id="setup-banner" class="card" style="display:none;border-color:#d4a017">
+  <h3 style="color:#d4a017">Chatbot not configured</h3>
+  <p>The shopkeeper chatbot is installed but doesn't have an API key yet. You can either:</p>
+  <ul>
+    <li>Set <code>CHATBOT_ENABLED=true</code> and <code>CHATBOT_API_KEY=...</code> in <code>.env</code>, then restart the container.</li>
+    <li>Or, set <code>CHATBOT_PROVIDER=mock</code> for development (no key, canned answers).</li>
+  </ul>
+  <p class="muted">Free API keys: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a> · <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">OpenRouter</a> · <a href="https://console.groq.com/keys" target="_blank" rel="noopener">Groq</a></p>
+</div>
+
+<div class="chat-wrap">
+  <div id="transcript" class="chat-transcript">
+    <div class="chat-msg assistant">
+      <div class="chat-msg-body">
+        <strong>Hi!</strong> I can answer questions about your shop's CCTV analytics.
+        Try one of these:
+        <ul style="margin:8px 0 0 18px">
+          <li>"How many people are in the shop right now?"</li>
+          <li>"What were the busiest hours this week?"</li>
+          <li>"Who are my top returning customers this month?"</li>
+          <li>"What's the average visit frequency?"</li>
+          <li>"How long do customers typically stay in the checkout zone?"</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+
+  <form id="chat-form" class="chat-form">
+    <textarea id="chat-input" name="question" rows="2"
+              placeholder="Ask a question about your shop…"
+              autocomplete="off" required></textarea>
+    <button type="submit" id="chat-send">Send</button>
+  </form>
+
+  <div class="muted chat-meta">
+    <span id="chat-usage">—</span>
+    · <a href="/analysis" class="vip-link">View dashboard</a>
+  </div>
+</div>
+
+<script>
+const transcript = document.getElementById('transcript');
+const form       = document.getElementById('chat-form');
+const input      = document.getElementById('chat-input');
+const sendBtn    = document.getElementById('chat-send');
+const usageEl    = document.getElementById('chat-usage');
+let   history    = [];   // OpenAI-format messages, only kept client-side
+
+function append(role, text) {
+  const div = document.createElement('div');
+  div.className = 'chat-msg ' + role;
+  const body = document.createElement('div');
+  body.className = 'chat-msg-body';
+  body.textContent = text;
+  div.appendChild(body);
+  transcript.appendChild(div);
+  transcript.scrollTop = transcript.scrollHeight;
+}
+
+function appendToolBadge(tools) {
+  if (!tools || !tools.length) return;
+  const div = document.createElement('div');
+  div.className = 'chat-tools';
+  div.textContent = '🔧 ' + tools.join(', ');
+  transcript.appendChild(div);
+  transcript.scrollTop = transcript.scrollHeight;
+}
+
+async function refreshStatus() {
+  try {
+    const r = await fetch('/api/chat/status').then(r => r.json());
+    document.getElementById('setup-banner').style.display = r.configured ? 'none' : '';
+    if (r.configured) {
+      usageEl.textContent = `Provider: ${r.provider} · Model: ${r.model}`;
+    } else {
+      usageEl.textContent = 'Not configured';
+    }
+  } catch (e) {
+    usageEl.textContent = 'Status unavailable';
+  }
+}
+
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const q = input.value.trim();
+  if (!q) return;
+
+  append('user', q);
+  history.push({role: 'user', content: q});
+  input.value = '';
+  sendBtn.disabled = true;
+  sendBtn.textContent = '…';
+
+  try {
+    const r = await fetch('/api/chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({question: q, history: history.slice(0, -1)}),
+    });
+    if (r.status === 401) {
+      append('assistant', 'Session expired. Please log in again.');
+      return;
+    }
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    if (data.tool_log && data.tool_log.length) appendToolBadge(data.tool_log);
+    append('assistant', data.answer || '(no answer)');
+    history.push({role: 'assistant', content: data.answer || ''});
+    if (data.usage) {
+      usageEl.textContent = `Today: ${data.usage.today} / ${data.usage.limit} questions`;
+    }
+  } catch (err) {
+    append('assistant', 'Network error: ' + err.message);
+  } finally {
+    sendBtn.disabled = false;
+    sendBtn.textContent = 'Send';
+    input.focus();
+  }
+});
+
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    form.requestSubmit();
+  }
+});
+
+refreshStatus();
+</script>
+
+<style>
+.chat-wrap { max-width: 760px; }
+.chat-transcript {
+  background: var(--card); border: 1px solid #222; border-radius: 10px;
+  padding: 16px; height: 60vh; overflow-y: auto; margin-bottom: 12px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.chat-msg { display: flex; max-width: 85%; }
+.chat-msg.user { align-self: flex-end; }
+.chat-msg.assistant { align-self: flex-start; }
+.chat-msg-body {
+  padding: 10px 14px; border-radius: 12px; line-height: 1.45; white-space: pre-wrap;
+}
+.chat-msg.user .chat-msg-body { background: var(--accent); color: #fff; }
+.chat-msg.assistant .chat-msg-body { background: #1f1f1f; color: var(--text, #e8eaed); }
+.chat-tools {
+  align-self: flex-start; font-size: 0.7em; color: var(--muted);
+  background: rgba(79,140,255,0.08); padding: 3px 10px; border-radius: 999px;
+  font-family: monospace;
+}
+.chat-form { display: flex; gap: 8px; margin-bottom: 8px; }
+.chat-form textarea {
+  flex: 1; resize: vertical; min-height: 50px; max-height: 200px;
+  background: var(--card); color: var(--text, #e8eaed);
+  border: 1px solid #333; border-radius: 8px; padding: 10px;
+  font-family: inherit; font-size: 0.95em;
+}
+.chat-form button {
+  background: var(--accent); color: #fff; border: none; border-radius: 8px;
+  padding: 0 20px; cursor: pointer; font-weight: 600;
+}
+.chat-form button:disabled { opacity: 0.5; cursor: not-allowed; }
+.chat-meta { font-size: 0.85em; }
+</style>
+{% endblock %}

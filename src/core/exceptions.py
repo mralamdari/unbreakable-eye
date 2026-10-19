@@ -3,13 +3,13 @@ Custom exceptions for vision pipeline with proper error hierarchy.
 Enables specific exception handling and better error diagnostics.
 """
 
-from loguru import logger
+from typing import Any
 
 
 class VisionError(RuntimeError):
     """Base exception for all vision pipeline errors."""
 
-    def __init__(self, message: str, context: dict | None = None):
+    def __init__(self, message: str, context: dict[str, Any] | None = None):
         """
         Args:
             message: Error description
@@ -18,11 +18,6 @@ class VisionError(RuntimeError):
         super().__init__(message)
         self.message = message
         self.context = context or {}
-        
-        if self.context:
-            logger.error(f"{self.__class__.__name__}: {message} | Context: {self.context}")
-        else:
-            logger.error(f"{self.__class__.__name__}: {message}")
 
 
 class ModelLoadError(VisionError):

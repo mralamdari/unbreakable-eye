@@ -137,7 +137,7 @@ telegram_proc         = None
 
 # Shared embedding worker state
 embed_input_queue = None   # mp.Queue: all cameras send crops here
-embed_output_queues = {}   # cam_id -> mp.Queue: results back to each embedder
+embed_output_queues: dict = {}   # cam_id -> mp.Queue: results back to each embedder
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -496,11 +496,50 @@ if _cors_origins:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Health check
+# Health check + Prometheus metrics
 # ─────────────────────────────────────────────────────────────────────────────
 @app.get("/health")
 async def health():
     return {"status": "ok", "cameras": len(processors)}
+
+
+@app.get("/metrics")
+async def metrics():
+    """Minimal Prometheus exposition (no extra dep): process + pipeline stats."""
+    import psutil
+
+    def _db_counts():
+        try:
+            with get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) AS c FROM customers")
+                    customers = cur.fetchone()["c"]
+                    cur.execute("SELECT COUNT(*) AS c FROM embeddings")
+                    embeddings = cur.fetchone()["c"]
+                    return customers, embeddings
+        except Exception:
+            return -1, -1
+
+    customers, embeddings = await run_db(_db_counts)
+    proc = psutil.Process()
+    lines = [
+        "# HELP unbreakable_cameras_running Number of running camera pipelines",
+        "# TYPE unbreakable_cameras_running gauge",
+        f"unbreakable_cameras_running {len(processors)}",
+        "# HELP unbreakable_customers_total Customers in DB",
+        "# TYPE unbreakable_customers_total gauge",
+        f"unbreakable_customers_total {customers}",
+        "# HELP unbreakable_embeddings_total Embeddings in DB",
+        "# TYPE unbreakable_embeddings_total gauge",
+        f"unbreakable_embeddings_total {embeddings}",
+        "# HELP unbreakable_process_rss_bytes RSS memory",
+        "# TYPE unbreakable_process_rss_bytes gauge",
+        f"unbreakable_process_rss_bytes {proc.memory_info().rss}",
+        "# HELP unbreakable_process_cpu_percent CPU percent",
+        "# TYPE unbreakable_process_cpu_percent gauge",
+        f"unbreakable_process_cpu_percent {proc.cpu_percent(interval=None)}",
+    ]
+    return Response(content="\n".join(lines) + "\n", media_type="text/plain")
 
 # Load offline image once — served by generate() until has_frame.value is set.
 _offline_path = os.path.join(BASE_DIR, "web", "static", "camera_offline.jpg")
@@ -999,6 +1038,23 @@ async def analysis(request: Request):
     return resp
 
 
+@app.get("/customer/{customer_id}", response_class=HTMLResponse)
+async def customer_detail(request: Request, customer_id: int):
+    """Customer 360 view — full visit history for a single identified person."""
+    uid = get_current_user(request)
+    if uid is None:
+        return RedirectResponse(url="/login", status_code=302)
+    flash = get_flash_message(request)
+    resp  = templates.TemplateResponse("customer.html", {
+        "request": request,
+        "logged_in": True,
+        "customer_id": customer_id,
+        "flash_message": flash,
+    })
+    clear_flash_message(resp)
+    return resp
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # JSON API
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1310,6 +1366,221 @@ async def analysis_zone_stats(request: Request, cam_id: int | None = None):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Phase 1 — Shopkeeper analytics panel
+# All queries are user-scoped (a customer only "exists" for this user if they
+# were seen on one of the user's cameras). Camera-scoping happens inside the
+# SQL — multi-tenant safe by construction.
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.get("/api/analysis/live-state")
+async def analysis_live_state(request: Request):
+    """What's happening in the shop right now (last 2 minutes)."""
+    uid = get_current_user(request)
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    def _fetch():
+        from src.core.database import get_live_state
+        with get_connection() as conn:
+            return get_live_state(conn, uid)
+
+    return await run_db(_fetch)
+
+
+@app.get("/api/analysis/vip-customers")
+async def analysis_vip_customers(request: Request, limit: int = 10, days: int = 90):
+    """Top repeat customers ranked by total_visits × recency."""
+    uid = get_current_user(request)
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    limit = max(1, min(limit, 50))
+
+    def _fetch():
+        from src.core.database import get_vip_customers
+        with get_connection() as conn:
+            return get_vip_customers(conn, uid, limit=limit, days=days)
+
+    return await run_db(_fetch)
+
+
+@app.get("/api/analysis/loyalty")
+async def analysis_loyalty(request: Request, days: int = 30):
+    """Loyalty KPIs: retention, return rate, avg days between visits."""
+    uid = get_current_user(request)
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    days = max(1, min(days, 365))
+
+    def _fetch():
+        from src.core.database import get_loyalty_metrics
+        with get_connection() as conn:
+            return get_loyalty_metrics(conn, uid, days=days)
+
+    return await run_db(_fetch)
+
+
+@app.get("/api/analysis/customer/{customer_id}")
+async def analysis_customer_detail(request: Request, customer_id: int):
+    """Customer 360 — full stats, session timeline, cameras seen. User-scoped."""
+    uid = get_current_user(request)
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    def _fetch():
+        from src.core.database import get_customer_detail
+        with get_connection() as conn:
+            return get_customer_detail(conn, uid, customer_id)
+
+    result = await run_db(_fetch)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Customer not found for this account")
+    return result
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 2 — Entry/Exit + Conversion
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.get("/api/analysis/entry-exit")
+async def analysis_entry_exit(request: Request, days: int = 7):
+    """Door line-crossing counts: entries, exits, net occupancy flow."""
+    uid = get_current_user(request)
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    days = max(1, min(days, 365))
+
+    def _fetch():
+        from src.core.database import get_entry_exit_counts
+        with get_connection() as conn:
+            return get_entry_exit_counts(conn, uid, days=days)
+
+    return await run_db(_fetch)
+
+
+@app.get("/api/analysis/conversion")
+async def analysis_conversion(request: Request, days: int = 7):
+    """Conversion funnel: entered vs reached checkout zone (proxy for buys)."""
+    uid = get_current_user(request)
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    days = max(1, min(days, 365))
+
+    def _fetch():
+        from src.core.database import get_conversion_funnel
+        with get_connection() as conn:
+            return get_conversion_funnel(conn, uid, days=days)
+
+    return await run_db(_fetch)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Phase 3 — Visits
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.get("/api/analysis/visits")
+async def analysis_visit_stats(request: Request, days: int = 30):
+    """Aggregate visit analytics: avg duration, bounce rate, long visits."""
+    uid = get_current_user(request)
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    days = max(1, min(days, 365))
+
+    def _fetch():
+        from src.core.database import get_visit_stats
+        with get_connection() as conn:
+            return get_visit_stats(conn, uid, days=days)
+
+    return await run_db(_fetch)
+
+
+@app.get("/api/analysis/customer/{customer_id}/visits")
+async def analysis_customer_visits(request: Request, customer_id: int, limit: int = 30):
+    """Per-visit timeline for one customer. 404 if the customer isn't yours."""
+    uid = get_current_user(request)
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    limit = max(1, min(limit, 100))
+
+    def _fetch():
+        from src.core.database import get_visit_timeline
+        with get_connection() as conn:
+            return get_visit_timeline(conn, uid, customer_id, limit=limit)
+
+    visits = await run_db(_fetch)
+    if visits is None or (isinstance(visits, list) and not visits):
+        # Distinguish "customer exists, no visits" from "not your customer"
+        def _check():
+            from src.core.database import get_customer_detail
+            with get_connection() as conn:
+                return get_customer_detail(conn, uid, customer_id) is not None
+        if not await run_db(_check):
+            raise HTTPException(status_code=404, detail="Customer not found for this account")
+    return {"customer_id": customer_id, "visits": visits}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Chatbot API (Phase 5)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.get("/chat", response_class=HTMLResponse)
+async def chat_page(request: Request):
+    """Chat UI — natural-language analytics for the shopkeeper."""
+    uid = get_current_user(request)
+    if uid is None:
+        return RedirectResponse(url="/login", status_code=302)
+    flash = get_flash_message(request)
+    resp = templates.TemplateResponse("chat.html", {
+        "request": request,
+        "logged_in": True,
+        "flash_message": flash,
+    })
+    clear_flash_message(resp)
+    return resp
+
+
+@app.post("/api/chat")
+async def chat_endpoint(request: Request):
+    """Send a single question to the chatbot. Body: {question, history?}."""
+    uid = get_current_user(request)
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="invalid JSON body")
+    question = (body.get("question") or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="question is required")
+    if len(question) > 2000:
+        raise HTTPException(status_code=400, detail="question too long (max 2000 chars)")
+
+    history = body.get("history") or []
+    if not isinstance(history, list):
+        history = []
+
+    from src.chatbot.engine import ask
+    result = ask(uid, question, history=history)
+    return result
+
+
+@app.get("/api/chat/status")
+async def chat_status(request: Request):
+    """Whether the chatbot is configured for this user's key (or system default)."""
+    uid = get_current_user(request)
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    from src.chatbot import llm_client
+    from src.core.config import settings
+    return {
+        "enabled":  settings.CHATBOT_ENABLED,
+        "provider": settings.CHATBOT_PROVIDER,
+        "model":    settings.CHATBOT_MODEL,
+        "configured": llm_client.is_configured(),
+        "daily_limit": settings.CHATBOT_DAILY_LIMIT,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Zone management API
 # ─────────────────────────────────────────────────────────────────────────────
 @app.get("/api/zones/{cam_id}")
@@ -1338,17 +1609,30 @@ async def create_zone_endpoint(cam_id: int, request: Request):
     polygon = body.get("polygon")  # [[x1,y1],[x2,y2],...]
     zone_type = body.get("zone_type", "area")
     color = body.get("color", "#4f8cff")
+    zone_kind = body.get("zone_kind", "general")
 
-    if not polygon or len(polygon) < 3:
-        raise HTTPException(status_code=400, detail="Polygon must have at least 3 points")
+    # Line zones need exactly 2 points; area zones need >= 3
+    if zone_type == "line":
+        if not polygon or len(polygon) < 2:
+            raise HTTPException(status_code=400,
+                                detail="Line zone needs at least 2 points")
+    elif not polygon or len(polygon) < 3:
+        raise HTTPException(status_code=400,
+                            detail="Polygon must have at least 3 points")
+
+    allowed_kinds = {"entry", "checkout", "queue", "browse", "general"}
+    if zone_kind not in allowed_kinds:
+        raise HTTPException(status_code=400,
+                            detail=f"zone_kind must be one of {sorted(allowed_kinds)}")
 
     def _insert():
         from src.core.database import create_zone
         with write_connection() as conn:
-            return create_zone(conn, cam_id, name, polygon, zone_type, color)
+            return create_zone(conn, cam_id, name, polygon, zone_type, color,
+                               zone_kind=zone_kind)
 
     zone_id = await run_db(_insert)
-    return {"id": zone_id, "name": name, "zone_type": zone_type}
+    return {"id": zone_id, "name": name, "zone_type": zone_type, "zone_kind": zone_kind}
 
 
 @app.delete("/api/zones/{zone_id}")

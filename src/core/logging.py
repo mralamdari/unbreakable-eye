@@ -1,5 +1,6 @@
 import sys
 import logging
+from pathlib import Path
 from loguru import logger
 from src.core.config import settings
 from types import FrameType
@@ -62,18 +63,18 @@ def setup_logging():
         level=settings.LOG_LEVEL,
         format=log_format,
         serialize=serialize,
-        backtrace=True,
-        diagnose=True,
+        backtrace=False,
+        diagnose=False,
     )
 
-    # 4. [...](asc_slot://start-slot-5)Add File Sink (Optional: Rotating File)
+    # 4. Add File Sink (Optional: Rotating File)
     # Automatically rotates file every 10 MB, keeps for 1 week
+    Path("logs").mkdir(parents=True, exist_ok=True)
     logger.add(
         "logs/app.log",
         rotation="10 MB",
         retention="1 week",
-        # level="WARNING",  # Only save warnings/errors to disk
-        level="DEBUG",  # "DEBUG" save everything on disk
+        level="WARNING",  # Only save warnings/errors to disk (was DEBUG -> disk spam)
         compression="zip"
     )
 

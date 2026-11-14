@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     # --- LOGGING ---
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO" # DEBUG, INFO, WARNING, ERROR
     LOG_JSON: bool = False  # Set to True for structured logs in production
-
+    REID_ENABLED: bool = False # Set True for Version 2 with Re-Identification system
     # --- INPUT ---
     RTSP_URL: str = "0" # "0" for webcam, or actual RTSP link
 
@@ -54,16 +54,6 @@ class Settings(BaseSettings):
     GT_COMPARE_JSON_PATH: str = 'comparison_outputs/gt_match.json'
     PRED_RECORD_ENABLED: bool = False  # opt-in pred sqlite recording (was hardcoded True)
 
-    # --- CROP DUMP (Re-ID debugging) ---
-    # Saves the exact person crops fed to the embedding model, organized by
-    # camera + tracker ID. Purpose: visually debug why a person's Customer ID
-    # changes when they bend/turn. Files land in CROP_DUMP_DIR/cam{N}/tracker_{tid}/
-    CROP_DUMP_ENABLED: bool = False
-    CROP_DUMP_DIR: str = "data/annotations"
-    CROP_DUMP_EVERY_N: int = 5        # save every Nth frame per track
-    CROP_DUMP_MAX_PER_TRACK: int = 60 # cap per tracker (oldest deleted first)
-    
-    
     # Display/native resolution — used for display SHM and crop extraction
     NATIVE_WIDTH:     int = 1920
     NATIVE_HEIGHT:    int = 1080

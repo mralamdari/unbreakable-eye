@@ -20,8 +20,19 @@
 
     zones.forEach(function (zone) {
       var poly = zone.polygon;
-      if (!poly || poly.length < 3) return;
+      if (!poly || poly.length < 2) return;
       var color = zone.color || '#4f8cff';
+
+      // Line zone (2 points): stroke only, no fill
+      if (poly.length === 2) {
+        ctx.beginPath();
+        ctx.moveTo(poly[0][0] * w, poly[0][1] * h);
+        ctx.lineTo(poly[1][0] * w, poly[1][1] * h);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        return;
+      }
 
       // Fill polygon
       ctx.beginPath();
@@ -59,8 +70,18 @@
     zones.forEach(function (zone, idx) {
       var div = document.createElement('div');
       div.className = 'zone-label';
-      div.textContent = zone.name || 'Zone ' + (idx + 1);
       div.style.backgroundColor = zone.color || '#4f8cff';
+      if (zone.zone_type === 'line') {
+        // Two-row pill on the line: name + live ↑/↓ counts
+        div.dataset.zoneId = zone.id;
+        div.textContent = zone.name || 'Line';
+        var span = document.createElement('span');
+        span.className = 'line-flow-txt';
+        span.textContent = '...';
+        div.appendChild(span);
+      } else {
+        div.textContent = zone.name || 'Zone ' + (idx + 1);
+      }
       tile.appendChild(div);
     });
   }
@@ -135,6 +156,92 @@
           if (zones.length === 0) return;
 
           createLabelElements(tile, zones);
+
+          // ── Line-flow panel (left side of the stream) ──
+          // Sits inside the visible image rect, so it rescales with tile
+          // zoom / resize the same way the zone overlay does.
+          var lineZones = zones.filter(z => z.zone_type === 'line');
+          var flowData = {};
+          var panel = null, panelRows = null;
+
+          function buildFlowPanel() {
+            panel = document.createElement('div');
+            panel.className = 'tile-flow';
+            var title = document.createElement('div');
+            title.className = 'tf-title';
+            title.textContent = 'Line flow · today';
+            panelRows = document.createElement('div');
+            panelRows.className = 'tf-rows';
+            panel.appendChild(title);
+            panel.appendChild(panelRows);
+            tile.appendChild(panel);
+          }
+
+          function refreshFlowText() {
+            if (!panelRows) return;
+            panelRows.textContent = '';
+            lineZones.forEach(z => {
+              var f = flowData[z.id];
+              var nameRow = document.createElement('div');
+              nameRow.className = 'tf-name';
+              nameRow.textContent = z.name || 'Line';
+              var numRow = document.createElement('div');
+              numRow.className = 'tf-nums';
+              var up = document.createElement('span');
+              up.className = 'tf-in';
+              up.textContent = '↑ ' + (f ? f.in : '...');
+              var dn = document.createElement('span');
+              dn.className = 'tf-out';
+              dn.textContent = '↓ ' + (f ? f.out : '...');
+              var net = document.createElement('span');
+              net.className = 'tf-net';
+              net.textContent = f ? ('net ' + (f.in - f.out)) : '';
+              numRow.appendChild(up);
+              numRow.appendChild(dn);
+              numRow.appendChild(net);
+              panelRows.appendChild(nameRow);
+              panelRows.appendChild(numRow);
+            });
+
+            // Update the pill badges on the line labels too
+            document.querySelectorAll('.zone-label[data-zone-id]').forEach(el => {
+              var fb = flowData[el.dataset.zoneId];
+              var span = el.querySelector('.line-flow-txt');
+              if (span) span.textContent = fb ? ('↑ ' + fb.in + '  ↓ ' + fb.out) : '...';
+            });
+
+            console.log('[flow][monitor] RENDER panelRows=' + (panelRows ? 'set' : 'MISSING') +
+              ' labels=' + document.querySelectorAll('.zone-label[data-zone-id]').length +
+              ' data=' + JSON.stringify(flowData));
+          }
+
+          async function pollFlow() {
+            for (const z of lineZones) {
+              const url = '/api/analysis/entry-exit?today=1&cam_id=' + camId + '&zone_id=' + z.id;
+              try {
+                const resp = await fetch(url);
+                if (resp.ok) {
+                  const d = await resp.json();
+                  console.log('[flow][monitor] cam=' + camId + ' zone=' + z.id + ' url=' + url + ' ->', JSON.stringify(d));
+                  flowData[z.id] = { in: d.entries, out: d.exits };
+                } else {
+                  const body = await resp.text().catch(() => '');
+                  console.warn('[flow][monitor] HTTP ' + resp.status + ' url=' + url + ' body=' + body.slice(0, 200));
+                }
+              } catch (e) {
+                console.warn('[flow][monitor] fetch error url=' + url, e);
+              }
+            }
+            console.log('[flow][monitor] flowData=' + JSON.stringify(flowData));
+            refreshFlowText();
+          }
+
+          if (lineZones.length) {
+            buildFlowPanel();
+            refreshFlowText();
+            pollFlow();
+            setInterval(pollFlow, 7000);
+          }
 
           function render() {
             if (sizeCanvasToTile(canvas, tile)) {

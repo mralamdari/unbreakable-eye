@@ -363,7 +363,8 @@ def _startup_sync(user_cameras: list) -> None:
     batched_det_proc = _start_batched_detector()
 
     # 5. ONE shared_embedder — single OSNet session for all cameras
-    _start_shared_embedder()
+    if settings.REID_ENABLED:
+        _start_shared_embedder()
 
     # 6. Start all readers + embedders simultaneously
     for proc in processors.values():
@@ -407,7 +408,10 @@ async def apply_changes(user_cameras: list) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global CTX, db_queue, db_writer_proc, frame_ready_queue, global_stop_event, batched_det_proc
-    global alert_queue, telegram_proc
+    # BUG FIX: analytics_queue was missing here — lifespan created a local
+    # shadow while pipelines read the module-level None, so every detection/
+    # zone event was dropped silently (detection_events/zone_events = 0).
+    global alert_queue, analytics_queue, telegram_proc
 
     CTX               = mp.get_context("spawn")
     global_stop_event = CTX.Event()
@@ -420,6 +424,23 @@ async def lifespan(app: FastAPI):
 
     with get_connection() as conn:
         load_cache(conn)
+
+    # Backfill: give every existing camera a default entrance line.
+    # Idempotent — cameras that already have a line zone are skipped.
+    # NOTE: get_connection() returns the pooled conn when its with-block
+    # ends, so the backfill opens its own block — never reuse `conn` after.
+    from src.core.database import seed_entrance_line
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM cameras")
+            cam_ids = [r['id'] for r in cur.fetchall()]
+        seeded = 0
+        for cid in cam_ids:
+            if seed_entrance_line(conn, cid) is not None:
+                seeded += 1
+        conn.commit()
+        if seeded:
+            logger.info(f"Seeded default entrance line for {seeded} camera(s)")
 
     # db_writer starts at app boot — owns the embedding cache.
     # Pipelines start on first login via apply_changes().
@@ -494,6 +515,21 @@ if _cors_origins:
         allow_headers=["*"],
     )
 
+
+async def require_camera_owner(cam_id: int, uid: int) -> None:
+    """Raise 404 unless this camera belongs to this user.
+    404 rather than 403, so people can't probe which camera IDs exist."""
+    def _check():
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id FROM cameras WHERE id = %s AND user_id = %s",
+                    (cam_id, uid),
+                )
+                return cur.fetchone() is not None
+
+    if not await run_db(_check):
+        raise HTTPException(status_code=404, detail="Camera not found")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Health check + Prometheus metrics
@@ -794,18 +830,49 @@ async def register_camera(
         flash_message(resp, "Camera name and URL are required.", "danger")
         return resp
 
+    ## The clinet can't add the same camera URL twice
     def _insert():
         with get_connection() as conn:
             with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM cameras WHERE user_id = %s AND name = %s",
+                    (uid, name.strip()),
+                )
+                if cur.fetchone():
+                    return "name"
+                cur.execute(
+                    "SELECT 1 FROM cameras WHERE user_id = %s AND stream_url = %s",
+                    (uid, url.strip()),
+                )
+                if cur.fetchone():
+                    return "url"
                 cur.execute(
                     "INSERT INTO cameras (name, stream_url, user_id) VALUES (%s, %s, %s) RETURNING id",
                     (name.strip(), url.strip(), uid),
                 )
                 cam_id = cur.fetchone()["id"]
+                from src.core.database import seed_entrance_line
+                seed_entrance_line(conn, cam_id)
+
             conn.commit()
             return cam_id
 
-    cam_id = await run_db(_insert)
+    result = await run_db(_insert)
+    if result == "name":
+        resp = RedirectResponse(url="/register", status_code=302)
+        flash_message(resp, f"A camera named '{name.strip()}' already exists. Pick another name.", "danger")
+        return resp
+    if result == "url":
+        resp = RedirectResponse(url="/register", status_code=302)
+        flash_message(resp, "You already added this camera.", "danger")
+        return resp
+    
+    cam_id = result
+    if cam_id is None:
+        resp = RedirectResponse(url="/register", status_code=302)
+        flash_message(resp, "You already added this camera.", "danger")
+        return resp
+    
     global cameras_dirty
     cameras_dirty = True
     logger.info(f"Camera {cam_id} '{name.strip()}' added — changes staged")
@@ -876,6 +943,8 @@ async def single_frame(cam_id: int, request: Request):
     if uid is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
+    await require_camera_owner(cam_id, uid)
+
     processor = processors.get(cam_id)
     if processor is None or not processor.has_frame.value:
         return Response(content=_OFFLINE_JPEG, media_type="image/jpeg")
@@ -893,12 +962,13 @@ async def video_feed(cam_id: int, request: Request):
     uid = get_current_user(request)
     if uid is None:
         return RedirectResponse(url="/", status_code=302)
-
+    
+    await require_camera_owner(cam_id, uid)
+    
     async def generate():
         last_buf:     bytes | None = None
         interval = 1.0 / 30
         processor = None
-
         try:
             while True:
                 # Re-fetch processor each iteration so we pick up pipelines
@@ -1074,13 +1144,18 @@ async def api_state(request: Request):
                 cameras = cur.fetchall()
 
                 cur.execute("""
-                    SELECT id, first_seen, last_seen
-                    FROM customers
-                    ORDER BY last_seen DESC
+                    SELECT c.id, c.first_seen, c.last_seen
+                    FROM customers c
+                    WHERE EXISTS (
+                        SELECT 1 FROM embeddings e
+                        JOIN cameras cam ON cam.id = e.camera_id
+                        WHERE e.customer_id = c.id AND cam.user_id = %s
+                    )
+                    ORDER BY c.last_seen DESC
                     LIMIT 50
-                """)
+                """, (uid,))
+                
                 customers = cur.fetchall()
-
                 cur.execute("""
                     SELECT d.id, d.camera_id, d.timestamp, d.bbox,
                            e.customer_id
@@ -1126,6 +1201,7 @@ async def camera_status(cam_id: int, request: Request):
     if uid is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
+    await require_camera_owner(cam_id, uid)
     proc = processors.get(cam_id)
     alive = proc is not None and getattr(getattr(proc, "p_reader", None), "is_alive", lambda: False)()
     return {
@@ -1147,19 +1223,31 @@ async def analysis_overview(request: Request):
     def _fetch():
         with get_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) AS cnt FROM customers")
+                cur.execute("""
+                    SELECT COUNT(DISTINCT e.customer_id) AS cnt
+                    FROM embeddings e
+                    JOIN cameras cam ON cam.id = e.camera_id
+                    WHERE cam.user_id = %s
+                """, (uid,))
                 total_customers = cur.fetchone()["cnt"]
 
-                cur.execute("SELECT COUNT(*) AS cnt FROM detections")
+                cur.execute("""
+                    SELECT COUNT(*) AS cnt
+                    FROM detections d
+                    JOIN cameras cam ON cam.id = d.camera_id
+                    WHERE cam.user_id = %s
+                """, (uid,))
                 total_detections = cur.fetchone()["cnt"]
-
+                
                 # Active now = distinct tracker_ids seen in last 5 minutes
                 import time
                 cutoff = time.time() - 300
-                cur.execute(
-                    "SELECT COUNT(DISTINCT tracker_id) AS cnt FROM detection_events WHERE timestamp > %s",
-                    (cutoff,),
-                )
+                cur.execute("""
+                    SELECT COUNT(DISTINCT de.tracker_id) AS cnt
+                    FROM detection_events de
+                    JOIN cameras cam ON cam.id = de.camera_id
+                    WHERE de.timestamp > %s AND cam.user_id = %s
+                """, (cutoff, uid))
                 active_now = cur.fetchone()["cnt"]
 
             return {
@@ -1182,7 +1270,7 @@ async def analysis_footfall(request: Request, interval: str = "hour", days: int 
             # Get first camera for the user
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT id FROM cameras WHERE user_id = %s LIMIT 1",
+                    "SELECT id FROM cameras WHERE user_id = %s ORDER BY id LIMIT 1",
                     (uid,),
                 )
                 row = cur.fetchone()
@@ -1212,7 +1300,7 @@ async def analysis_occupancy(request: Request, hours: int = 24):
         with get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT id FROM cameras WHERE user_id = %s LIMIT 1",
+                    "SELECT id FROM cameras WHERE user_id = %s ORDER BY id LIMIT 1",
                     (uid,),
                 )
                 row = cur.fetchone()
@@ -1243,7 +1331,7 @@ async def analysis_dwell(request: Request, zone_id: int | None = None):
         with get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT id FROM cameras WHERE user_id = %s LIMIT 1",
+                    "SELECT id FROM cameras WHERE user_id = %s ORDER BY id LIMIT 1",
                     (uid,),
                 )
                 row = cur.fetchone()
@@ -1299,7 +1387,7 @@ async def analysis_peak_hours(request: Request):
         with get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT id FROM cameras WHERE user_id = %s LIMIT 1",
+                    "SELECT id FROM cameras WHERE user_id = %s ORDER BY id LIMIT 1",
                     (uid,),
                 )
                 row = cur.fetchone()
@@ -1324,7 +1412,7 @@ async def analysis_repeat_visitors(request: Request, days: int = 30):
         with get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT id FROM cameras WHERE user_id = %s LIMIT 1",
+                    "SELECT id FROM cameras WHERE user_id = %s ORDER BY id LIMIT 1",
                     (uid,),
                 )
                 row = cur.fetchone()
@@ -1349,7 +1437,7 @@ async def analysis_zone_stats(request: Request, cam_id: int | None = None):
             if cam_id is None:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT id FROM cameras WHERE user_id = %s LIMIT 1",
+                        "SELECT id FROM cameras WHERE user_id = %s ORDER BY id LIMIT 1",
                         (uid,),
                     )
                     row = cur.fetchone()
@@ -1442,7 +1530,11 @@ async def analysis_customer_detail(request: Request, customer_id: int):
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.get("/api/analysis/entry-exit")
-async def analysis_entry_exit(request: Request, days: int = 7):
+async def analysis_entry_exit(
+    request: Request, days: int = 7,
+    cam_id: int | None = None, zone_id: int | None = None,
+    today: bool = False,
+):
     """Door line-crossing counts: entries, exits, net occupancy flow."""
     uid = get_current_user(request)
     if uid is None:
@@ -1452,7 +1544,9 @@ async def analysis_entry_exit(request: Request, days: int = 7):
     def _fetch():
         from src.core.database import get_entry_exit_counts
         with get_connection() as conn:
-            return get_entry_exit_counts(conn, uid, days=days)
+            return get_entry_exit_counts(conn, uid, days=days,
+                                         cam_id=cam_id, zone_id=zone_id,
+                                         today=today)
 
     return await run_db(_fetch)
 
@@ -1589,6 +1683,7 @@ async def list_zones(cam_id: int, request: Request):
     if uid is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
+    await require_camera_owner(cam_id, uid)
     def _fetch():
         from src.core.database import get_zones_for_camera
         with get_connection() as conn:
@@ -1604,6 +1699,7 @@ async def create_zone_endpoint(cam_id: int, request: Request):
     if uid is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
+    await require_camera_owner(cam_id, uid)
     body = await request.json()
     name = body.get("name", "Zone")
     polygon = body.get("polygon")  # [[x1,y1],[x2,y2],...]

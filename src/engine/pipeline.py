@@ -67,81 +67,6 @@ def normal_detections_subset(dets: sv.Detections, idxs: list[int]) -> sv.Detecti
     sub = dets[np.array(idxs, dtype=int)]
     return sub
 # ─────────────────────────────────────────────────────────────────────────────
-# CROP DUMP (Step 1 — Re-ID debugging)
-
-# Saves the exact person crops that go to the embedding model so you can SEE
-# what OSNet receives when an ID churn happens (person bends, turns, etc).
-
-# Layout:  CROP_DUMP_DIR/cam{N}/tracker_{tid}/{frame}_{cust}_{dist}.jpg
-#   - frame counter in the name → chronological order per track
-#   - customer_id (or 'none') → shows which identity the system believed
-#   - match distance → how close the embedding was at that moment
-
-# Frequency: every CROP_DUMP_EVERY_N frames per track + ALWAYS on identity
-# change (track rebind / new customer). Capped per track to protect disk.
-# ─────────────────────────────────────────────────────────────────────────────
-def _dump_crops(cam_id, frame, crop_meta_list, dump_dir,
-                track_to_customer, frame_num, every_n, max_per_track,
-                counts, identity_changed=None, track_dist=None
-):
-    """
-    Save person crops for debugging.
-
-    Args:
-        frame: full BGR frame (native inference resolution).
-        crop_meta_list: [(crop_box, center, bw, bh, tracker_id, conf), ...]
-        identity_changed: optional set of tracker_ids whose customer binding
-            changed this frame — those always get saved regardless of every_n.
-        track_dist: optional dict {tracker_id: float} — match distance used
-            when the tracker last bound to its customer (NaN if unknown).
-    """
-    try:
-        for crop_box, center, bbox_w, bbox_h, tracker_id, conf in crop_meta_list:
-            x1, y1, x2, y2 = [int(v) for v in crop_box]
-            crop = frame[max(0, y1):y2, max(0, x1):x2]
-            if crop.size == 0:
-                continue
-
-            tid = int(tracker_id)
-            key = (cam_id, tid)
-            saved = counts.get(key, 0)
-
-            is_identity_change = bool(identity_changed and tid in identity_changed)
-            if not is_identity_change and (frame_num % every_n) != 0:
-                continue
-            if saved >= max_per_track and not is_identity_change:
-                continue
-
-            track_dir = os.path.join(dump_dir, f"cam{cam_id}", f"tracker_{tid}")
-            os.makedirs(track_dir, exist_ok=True)
-
-            cust = track_to_customer.get(tracker_id)
-            cust_str = f"cust{cust}" if cust is not None else "none"
-            dist = (track_dist or {}).get(tracker_id, float("nan"))
-            dist_str = f"d{dist:.3f}" if dist == dist else "d-nan"  # NaN-safe
-            ts = time.strftime("%H%M%S")
-            fname = f"f{frame_num:06d}_{cust_str}_{dist_str}_{ts}_{saved:03d}.jpg"
-
-            path = os.path.join(track_dir, fname)
-            # Save the RAW crop (what OSNet sees pre-resize) — full detail
-            cv2.imwrite(path, crop)
-            counts[key] = saved + 1
-
-            # Rotate: if way over cap, delete oldest (identity-change shots
-            # may push past cap slightly — acceptable for a debug feature)
-            if counts[key] > max_per_track * 2:
-                files = sorted(
-                    f for f in os.listdir(track_dir) if f.endswith(".jpg"))
-                for old in files[:len(files) - max_per_track]:
-                    try:
-                        os.remove(os.path.join(track_dir, old))
-                    except OSError:
-                        pass
-                counts[key] = max_per_track
-    except Exception as e:
-        logger.warning(f"crop dump failed: {e}")
-
-# ─────────────────────────────────────────────────────────────────────────────
 # SHARED EMBEDDING WORKER
 #
 # Single process that owns ONE OSNet session for ALL cameras.
@@ -765,19 +690,19 @@ def process_frame(
                     duration, alert_limiter,
                 )
 
-        if run_embedding:
+        unique_visitors.add(tracker_id)
+        if run_embedding and settings.REID_ENABLED:
             input_tensor, crop_box, center_point, bbox_w, bbox_h, crop_flag = preprocess_crop(
                 frame, det_box,
                 model_input_size=(256, 128),
                 torso_ratio=settings.TORSO_RATIO)
             if not crop_flag:
-                unique_visitors.add(tracker_id)
                 crops_onnx.append(input_tensor)
                 crop_meta.append((
                     crop_box, center_point, bbox_w, bbox_h,
                     int(tracker_id), det_conf))  
                    
-    process_frame._last_det_event = _last_det_event
+        process_frame._last_det_event = _last_det_event
 
     # ── 3b. Track lifecycle + handoff (BoT-SORT style re-activation) ──────────
     # Runs BEFORE Re-ID (step 4) on purpose: if Re-ID ran first, a brand-new
@@ -790,11 +715,6 @@ def process_frame(
     _release_dead_trackers(_active_tids, track_to_customer, _lk, _td, _dead_registry, now_ts)
     _inherited = _inherit_from_dead(
         detections.tracker_id, track_to_customer, _lk, _dead_registry, now_ts)
-    if _inherited:
-        # (crop-dump bookkeeping, as before)
-        _changed = getattr(process_frame, "_identity_changed", set())
-        _changed |= _inherited
-        process_frame._identity_changed = _changed
 
     # ── 4. Embedding & Re-ID ──
     # Build as a dict: tracker_id -> label string
@@ -958,13 +878,6 @@ def process_frame(
                         except Exception as e:
                             logger.debug(f"Torso fallback failed for {tracker_id}: {e}")
 
-                # Crop dump: mark this tracker as identity-changed so its crop
-                # is always saved (the "ID just changed" moments are the whole
-                # point of the dump). Stored as a function attribute — the
-                # embedder_worker caller reads it after process_frame returns.
-                _changed = getattr(process_frame, "_identity_changed", set())
-                _changed.add(int(tracker_id))
-                process_frame._identity_changed = _changed
                 _tdist = getattr(process_frame, "_track_dist", {})
                 _tdist[int(tracker_id)] = float(match_dist)
                 process_frame._track_dist = _tdist
@@ -1030,8 +943,16 @@ def process_frame(
                 labels.append(f"ID# {customer_id} • {visit_str}{dwell_str}")
                 
         else:
-            # Tracker exists but not yet identified (first appearance, crop was bad)
-            labels.append(f"#Track:{int(tracker_id)} Conf# {det_conf:.2f}")
+            # Tracker exists but not yet identified (first appearance, crop was
+            # bad), or Re-ID is disabled (presence mode). Client view shows the
+            # live dwell only; debug view keeps tracker/conf detail.
+            if SHOW_DEBUG_INFO:
+                labels.append(f"#Track:{int(tracker_id)} Conf# {det_conf:.2f}")
+            else:
+                dwell_str = ""
+                if tracker_id in zone0_dwell_start:
+                    dwell_str = f"{now_ts - zone0_dwell_start[tracker_id]:.0f}s"
+                labels.append(dwell_str)
 
     if SHOW_DEBUG_INFO:
         # Append live dwell time + loiter flag to each label. zone 0 is the
@@ -1467,18 +1388,6 @@ def embedder_worker(
     REEMBED_INTERVAL = 1.0  # seconds
     _reembed_last: dict = {}
 
-    # ── Crop dump (Step 1) state ──
-    crop_dump_enabled = settings.CROP_DUMP_ENABLED
-    crop_dump_dir = settings.CROP_DUMP_DIR
-    crop_dump_every_n = max(1, settings.CROP_DUMP_EVERY_N)
-    crop_dump_max = max(1000, settings.CROP_DUMP_MAX_PER_TRACK)
-    _crop_dump_counts: dict = {}   # (cam_id, tracker_id) -> images saved
-    if crop_dump_enabled:
-        _dump_root = os.path.join(crop_dump_dir, f"cam{cam_id}")
-        os.makedirs(_dump_root, exist_ok=True)
-        logger.info(f"CROP DUMP enabled → {_dump_root} "
-                    f"(every {crop_dump_every_n} frames, max {crop_dump_max}/track)")
-
     # Pred recording (opt-in eval) — scoped to embedder_worker, not reader.
     # gt_store lives in scripts/, not src/ — import tolerantly so a missing
     # module can never crash the pipeline (was ModuleNotFoundError in prod).
@@ -1622,10 +1531,12 @@ def embedder_worker(
             _last = _reembed_last.get(_tid, 0.0)
             if _tid in track_to_customer and (_now_gate - _last) < REEMBED_INTERVAL:
                 continue  # bound and fresh — skip re-embedding
+            unique_visitors.add(int(_tid))
             _gated_detections.append(det)
             _reembed_last[_tid] = _now_gate
 
-        if run_embedding and embed_input_queue is not None and embed_output_queue is not None:
+        if run_embedding and settings.REID_ENABLED \
+                and embed_input_queue is not None and embed_output_queue is not None:
             crops_onnx = []
             crop_meta_list = []
             for det in _gated_detections:
@@ -1636,7 +1547,6 @@ def embedder_worker(
                     torso_ratio=settings.TORSO_RATIO)
                 
                 if not crop_flag:
-                    unique_visitors.add(tracker_id)
                     crops_onnx.append(input_tensor)
                     crop_meta_list.append((
                         crop_box, center_point, bbox_w, bbox_h,
@@ -1721,27 +1631,6 @@ def embedder_worker(
                 except Exception as e:
                     logger.warning(f"Line zone '{lz.name}' trigger failed: {e}")
 
-        # ── Crop dump (Step 1) — AFTER process_frame so the freshly bound
-        # tracker_ids are visible in track_to_customer. Reads the function
-        # attribute set by process_frame when a tracker binds to a new customer.
-        _dump_crops(cam_id, frame, crop_meta_list, crop_dump_dir,
-                            track_to_customer, _frame_count, crop_dump_every_n,
-                            crop_dump_max, _crop_dump_counts,
-                            identity_changed=True,
-                            track_dist=True)
-        
-        # if crop_dump_enabled:
-        #     _id_changed = getattr(process_frame, "_identity_changed", set())
-        #     _tdist = getattr(process_frame, "_track_dist", {})
-        #     if crops_onnx or _id_changed:
-        #         _dump_crops(cam_id, frame, crop_meta_list, crop_dump_dir,
-        #                     track_to_customer, _frame_count, crop_dump_every_n,
-        #                     crop_dump_max, _crop_dump_counts,
-        #                     identity_changed=_id_changed,
-        #                     track_dist=_tdist)
-        #         process_frame._identity_changed = set()  # consumed
-        #     # _track_dist persists across frames — pruned inside process_frame
-
         annotated = process_frame(
             frame=frame,
             display_frame=render_frame,
@@ -1794,11 +1683,7 @@ def embedder_worker(
 
         # Periodic zone reload (every 30 seconds)
         _frame_count += 1
-        ssspath = os.path.join(crop_dump_dir,'cam3', f"{_frame_count}.jpg")
-        cv2.imwrite(ssspath, annotated)
-        
-        
-        
+
         if _frame_count % 300 == 0:  # ~300 frames at 10fps = 30 seconds
             now = time.time()
             if now - last_zone_reload > ZONE_RELOAD_INTERVAL:

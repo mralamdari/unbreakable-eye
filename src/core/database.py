@@ -1097,6 +1097,27 @@ def create_zone(conn, camera_id: int, name: str, polygon: list,
         )
         return cur.fetchone()["id"]
 
+def seed_entrance_line(conn, camera_id: int) -> int | None:
+    """Create a default entrance counting line for a camera if it has none.
+
+    Idempotent — safe to call on every registration and every app boot.
+    Returns the new zone id, or None if a line zone already exists.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM zones WHERE camera_id = %s AND zone_type = 'line' LIMIT 1",
+            (camera_id,),
+        )
+        if cur.fetchone() is not None:
+            return None
+        return create_zone(
+            conn, camera_id,
+            name="Entrance",
+            polygon=[[0.2, 0.85], [0.8, 0.85]],  # horizontal, near frame bottom
+            zone_type="line",
+            color="#22c55e",                     # green = counting line (areas are blue)
+            zone_kind="entry",
+        )
 
 def delete_zone(conn, zone_id: int) -> bool:
     """Delete a zone by id. Returns True if it existed."""
@@ -1131,32 +1152,53 @@ def record_line_crossing(
         return cur.fetchone()["id"]
 
 
-def get_entry_exit_counts(conn, user_id: int, days: int = 7) -> dict:
+def get_entry_exit_counts(conn, user_id: int, days: int = 7,
+                          cam_id: int | None = None,
+                          zone_id: int | None = None,
+                          today: bool = False) -> dict:
     """
     Entry/exit counts from line zones for the user's cameras.
-    Returns per-day and per-camera totals + net occupancy flow.
+    Optional cam_id/zone_id narrow the count to one camera or one
+    counting line. today=True switches from a rolling window to
+    since-local-midnight.
+    Returns totals + per-day breakdown + net occupancy flow.
     """
-    cutoff = datetime.now().timestamp() - days * 86_400
+    if today:
+        cutoff = datetime.now().replace(
+            hour=0, minute=0, second=0, microsecond=0).timestamp()
+    else:
+        cutoff = datetime.now().timestamp() - days * 86_400
+
+    conds = ["cam.user_id = %s", "lc.timestamp > %s"]
+    params = [user_id, cutoff]
+    if cam_id is not None:
+        conds.append("lc.camera_id = %s")
+        params.append(cam_id)
+    if zone_id is not None:
+        conds.append("lc.zone_id = %s")
+        params.append(zone_id)
+    where = " AND ".join(conds)
+
     with conn.cursor() as cur:
         cur.execute(
-            """SELECT COUNT(*) FILTER (WHERE direction = 'in')  AS entries,
-                      COUNT(*) FILTER (WHERE direction = 'out') AS exits
-               FROM line_crossings lc
-               JOIN cameras cam ON cam.id = lc.camera_id
-               WHERE cam.user_id = %s AND lc.timestamp > %s""",
-            (user_id, cutoff),
+            f"""SELECT COUNT(*) FILTER (WHERE direction = 'in')  AS entries,
+                       COUNT(*) FILTER (WHERE direction = 'out') AS exits
+                FROM line_crossings lc
+                JOIN cameras cam ON cam.id = lc.camera_id
+                WHERE {where}""",
+            tuple(params),
         )
         totals = dict(cur.fetchone() or {})
 
         cur.execute(
-            """SELECT date_trunc('day', TO_TIMESTAMP(lc.timestamp)) AS day,
-                      COUNT(*) FILTER (WHERE direction = 'in')  AS entries,
-                      COUNT(*) FILTER (WHERE direction = 'out') AS exits
-               FROM line_crossings lc
-               JOIN cameras cam ON cam.id = lc.camera_id
-               WHERE cam.user_id = %s AND lc.timestamp > %s
-               GROUP BY day ORDER BY day""",
-            (user_id, cutoff),
+            f"""SELECT date_trunc('day', TO_TIMESTAMP(lc.timestamp)) AS day,
+                       COUNT(*) FILTER (WHERE direction = 'in')  AS entries,
+                       COUNT(*) FILTER (WHERE direction = 'out') AS exits
+                FROM line_crossings lc
+                JOIN cameras cam ON cam.id = lc.camera_id
+                WHERE {where}
+                GROUP BY day ORDER BY day""",
+            tuple(params),
         )
         daily = [
             {"day": r["day"].isoformat() if hasattr(r["day"], "isoformat") else str(r["day"]),

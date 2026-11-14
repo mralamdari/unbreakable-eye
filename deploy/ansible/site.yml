@@ -1,0 +1,145 @@
+# ═══════════════════════════════════════════════════════════════════════════
+# unbreakable-eye — one-shot deploy playbook
+#
+#   Run from the control machine (your laptop, where Ansible is installed):
+#     cd deploy/ansible
+#     ansible-playbook -i inventory.ini site.yml
+#
+# What it does, in order (each task = one link in the chain):
+#   1. Install Docker Engine + compose plugin on the target (if missing)
+#   2. Ensure the swarm is initialized (idempotent — skipped if active)
+#   3. Clone/pull the project from GitHub (the node never touches your laptop's
+#      working tree — push before you deploy)
+#   4. Copy .env to the node if it's missing (it's gitignored, never in git)
+#   5. Build the API image ON the node (swarm cannot build)
+#   6. docker stack deploy → swarm reconciles desired state forever after
+#
+# Re-running is always safe (idempotent) — that's the Ansible way.
+# ═══════════════════════════════════════════════════════════════════════════
+
+- name: Deploy unbreakable-eye with Docker Swarm
+  hosts: ueye_nodes
+  become: true
+  vars:
+    project_dir: /opt/unbreakable-eye
+    repo_url: "https://github.com/YOUR_USERNAME/unbreakable-eye.git"  # ← change me
+    repo_version: main
+    api_image: unbreakable_eye/api:latest
+    stack_name: ueye
+    compose_file: deploy/docker-compose.swarm.yml
+
+  tasks:
+    # ── 1. Docker Engine ─────────────────────────────────────────────────────
+    - name: Install base packages
+      apt:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+          - git
+        update_cache: true
+
+    - name: Check whether Docker is already installed
+      command: docker --version
+      register: docker_check
+      changed_when: false
+      failed_when: false
+
+    - name: Install Docker from the official apt repository
+      when: docker_check.rc != 0
+      block:
+        - name: Create apt keyrings directory
+          file:
+            path: /etc/apt/keyrings
+            state: directory
+            mode: "0755"
+
+        - name: Add Docker GPG key
+          shell: curl -fsSL https://download.docker.com/linux/ubuntu/gpg |
+                 gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+          args:
+            creates: /etc/apt/keyrings/docker.gpg
+
+        - name: Add Docker apt repository
+          shell: >
+            echo "deb [arch=$(dpkg --print-architecture)
+            signed-by=/etc/apt/keyrings/docker.gpg]
+            https://download.docker.com/linux/ubuntu
+            $(. /etc/os-release && echo $VERSION_CODENAME) stable"
+            > /etc/apt/sources.list.d/docker.list
+          args:
+            creates: /etc/apt/sources.list.d/docker.list
+
+        - name: Install docker packages
+          apt:
+            name:
+              - docker-ce
+              - docker-ce-cli
+              - containerd.io
+              - docker-buildx-plugin
+              - docker-compose-plugin
+            update_cache: true
+
+    - name: Ensure Docker daemon is running and enabled
+      systemd:
+        name: docker
+        state: started
+        enabled: true
+
+    # ── 2. Swarm (built into Docker — no extra software) ────────────────────
+    - name: Check swarm state
+      command: docker info --format "{{.Swarm.LocalNodeState}}"
+      register: swarm_state
+      changed_when: false
+
+    - name: Initialize swarm on this node
+      command: docker swarm init --advertise-addr {{ ansible_default_ipv4.address }}
+      when: swarm_state.stdout != "active"
+      register: swarm_init
+      changed_when: "'swarm initialized' in swarm_init.stdout"
+
+    # ── 3. Code ──────────────────────────────────────────────────────────────
+    - name: Clone or update the project from git
+      git:
+        repo: "{{ repo_url }}"
+        dest: "{{ project_dir }}"
+        version: "{{ repo_version }}"
+        force: true          # node always mirrors the pushed branch
+
+    # ── 4. Secrets-on-node: .env (gitignored → must be shipped) ─────────────
+    - name: Check whether .env already exists on the node
+      stat:
+        path: "{{ project_dir }}/.env"
+      register: env_file
+
+    - name: Copy .env from the control machine (only if missing)
+      copy:
+        src: "{{ playbook_dir }}/../../.env"     # repo root .env
+        dest: "{{ project_dir }}/.env"
+        owner: root
+        mode: "0600"
+      when: not env_file.stat.exists
+      no_log: true             # never print secrets to the Ansible output
+
+    # ── 5. Image (swarm refuses build: — build here instead) ────────────────
+    - name: Build API image on the node
+      command: docker build -f infra/docker/Dockerfile -t {{ api_image }} .
+      args:
+        chdir: "{{ project_dir }}"
+      changed_when: true        # a rebuild IS a change — triggers the rollout
+
+    # ── 6. Desired state → Swarm takes over from here ───────────────────────
+    - name: Deploy stack to Swarm
+      command: docker stack deploy -c {{ compose_file }} {{ stack_name }}
+      args:
+        chdir: "{{ project_dir }}"
+      changed_when: true
+
+    - name: Show running services
+      command: docker service ls
+      register: services
+      changed_when: false
+
+    - name: Print services
+      debug:
+        var: services.stdout_lines

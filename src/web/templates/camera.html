@@ -1,11 +1,88 @@
 {% extends "base.html" %}
 {% block content %}
 
+<style>
+  /* ── Entrance-line drawing modal ── */
+  .line-modal-overlay {
+    position: fixed; inset: 0;
+    background: rgba(8, 12, 22, 0.72);
+    display: flex; align-items: center; justify-content: center;
+    z-index: 2000;
+  }
+  .line-modal {
+    background: #141a28; color: #e8eaed;
+    border: 1px solid #2a3a5a; border-radius: 12px;
+    padding: 24px 26px; width: 350px; max-width: 92vw;
+    box-shadow: 0 18px 50px rgba(0,0,0,.5);
+  }
+  .line-modal h3 { margin: 0 0 8px; font-size: 17px; }
+  .line-modal-hint { margin: 0 0 16px; font-size: 13.5px; line-height: 1.55; color: #aeb6c6; }
+  .line-modal label {
+    display: block; font-size: 11px; text-transform: uppercase;
+    letter-spacing: .06em; color: #8a93a6; margin-bottom: 6px;
+  }
+  .line-modal input {
+    width: 100%; box-sizing: border-box;
+    background: #0d1220; color: #e8eaed;
+    border: 1px solid #2a3a5a; border-radius: 8px;
+    padding: 10px 12px; font-size: 14px; margin-bottom: 18px;
+  }
+  .line-modal input:focus { outline: none; border-color: #4f8cff; }
+  .line-modal-actions { display: flex; gap: 10px; justify-content: flex-end; }
+  .line-modal-actions button {
+    border-radius: 8px; padding: 9px 16px; font-size: 14px; cursor: pointer;
+  }
+  .line-modal-cancel { background: transparent; color: #aeb6c6; border: 1px solid #2a3a5a; }
+  .line-modal-cancel:hover { background: #1a2234; }
+  .line-modal-start { background: #4f8cff; color: #fff; border: none; font-weight: 600; }
+  .line-modal-start:hover { background: #3a78e8; }
+  /* line badge in the sidebar list */
+  .zone-type-tag {
+    font-style: normal; font-size: 10px; margin-left: 6px; vertical-align: middle;
+    background: rgba(34,197,94,.12); color: #22c55e;
+    border: 1px solid rgba(34,197,94,.4); border-radius: 4px; padding: 1px 5px;
+  }
+
+  /* ── Line flow card (sidebar, one row per line) ── */
+  .line-flow-card {
+    background: #0d1220;
+    border: 1px solid #2a3a5a;
+    border-radius: 8px;
+    padding: 12px;
+    margin-bottom: 14px;
+    display: none;              /* JS shows it only when a line zone exists */
+  }
+  .line-flow-card .lfc-title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .06em;
+    color: #8a93a6; margin-bottom: 8px;
+  }
+  .lfc-row {
+    display: flex; justify-content: space-between; align-items: center;
+    font-size: 13px; padding: 3px 0; gap: 6px;
+  }
+  .lfc-name {
+    color: #e8eaed; font-weight: 600;
+    max-width: 120px; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap;
+  }
+  .lfc-in  { color: #22c55e; font-weight: 700; }
+  .lfc-out { color: #f97583; font-weight: 700; }
+
+  /* counts row inside the green Entrance pill over the video */
+  .zone-label .line-flow-txt {
+    display: block;
+    font-weight: 700;
+    font-size: 11px;
+    opacity: .95;
+  }
+</style>
+
 <div class="camera-page">
   <div class="camera-header">
     <a href="/monitor" class="back-link">&larr; Monitor</a>
     <h2>{{ camera.name }}</h2>
     <button class="zone-draw-btn" id="zone-toggle" onclick="toggleDrawing()">+ Zone</button>
+    <button class="zone-draw-btn" id="zone-line-btn" onclick="openLineModal()">+ Line</button>
     <button class="zone-refresh-btn" onclick="refreshFrame()">Refresh frame</button>
   </div>
 
@@ -20,10 +97,31 @@
 
     <div class="zone-sidebar" id="zone-sidebar">
       <h3>Zones</h3>
+      <div class="line-flow-card" id="line-flow-card">
+        <div class="lfc-title">Line flow &middot; today</div>
+        <div id="lfc-rows"></div>
+      </div>
       <div id="zone-list"></div>
     </div>
   </div>
 </div>
+
+<!-- Entrance-line drawing modal -->
+<div id="line-modal" class="line-modal-overlay" style="display:none;" onclick="closeLineModal()">
+  <div class="line-modal" onclick="event.stopPropagation()">
+    <h3>Draw an entrance line</h3>
+    <p class="line-modal-hint">
+      Draw a line across your door or entrance. People crossing it are
+      counted as <strong>entering</strong> and <strong>leaving</strong> the store.
+    </p>
+    <label for="line-name-input">Line name</label>
+    <input type="text" id="line-name-input" value="Entrance" maxlength="40" />
+    <div class="line-modal-actions">
+      <button class="line-modal-cancel" onclick="closeLineModal()">Cancel</button>
+      <button class="line-modal-start" onclick="startLineDrawing()">Start drawing</button>
+    </div>
+  </div>
+</div>  
 
 <script>
   const CAM_ID = {{ camera.id }};
@@ -34,6 +132,6 @@
     img.src = '/api/frame/' + CAM_ID + '?t=' + Date.now();
   }
 </script>
-<script src="/static/camera-zones.js?t={{ zones | length }}"></script>
+<script src="/static/camera-zones.js?v=4"></script>
 
 {% endblock %}

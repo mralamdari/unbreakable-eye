@@ -5,7 +5,7 @@ __pycache__/
 *.pyo
 *.pyd
 .Python
-.claude/worktrees/
+.claude/
 
 # Environment
 .env
@@ -36,6 +36,10 @@ models/
 # Data and logs
 data/
 logs/
+*.sqlite
+*.db
+build-log.txt
+comparison_outputs/
 
 # Media and archives
 *.mp4
@@ -49,6 +53,8 @@ cloudflare-worker/node_modules/
 
 # Editor artifacts
 .mimocode/
+.wrangler/
+.cron-lock
 
 # OS
 .DS_Store

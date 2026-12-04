@@ -22,7 +22,7 @@
   become: true
   vars:
     project_dir: /opt/unbreakable-eye
-    repo_url: "https://github.com/YOUR_USERNAME/unbreakable-eye.git"  # ← change me
+    repo_url: "https://github.com/mralamdari/unbreakable-eye.git"
     repo_version: main
     api_image: unbreakable_eye/api:latest
     stack_name: ueye

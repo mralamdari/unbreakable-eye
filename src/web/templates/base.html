@@ -18,7 +18,9 @@
                 <a href="/monitor">Monitor</a>
                 <a href="/analysis">Analysis</a>
                 <a href="/chat">Ask AI</a>
-                <a href="/logout">Log out</a>
+                <form action="/logout" method="post" class="inline">
+                    <button type="submit" class="btn btn-link">Logout</button>
+                </form>
             {% else %}
                 <a href="/register_user">Create account</a>
                 <a href="/login">Log in</a>

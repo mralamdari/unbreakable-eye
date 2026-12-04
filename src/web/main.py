@@ -530,6 +530,38 @@ async def require_camera_owner(cam_id: int, uid: int) -> None:
 
     if not await run_db(_check):
         raise HTTPException(status_code=404, detail="Camera not found")
+async def require_zone_owner(zone_id: int, uid: int) -> None:
+    """404 unless this zone belongs to one of the user's cameras."""
+    def _check():
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM zones z "
+                    "JOIN cameras cam ON cam.id = z.camera_id "
+                    "WHERE z.id = %s AND cam.user_id = %s",
+                    (zone_id, uid),
+                )
+                return cur.fetchone() is not None
+    if not await run_db(_check):
+        raise HTTPException(status_code=404, detail="Zone not found")
+
+async def require_first_camera(uid: int ) -> int:
+    """Return the user's first camera id, or 404 if they have none.
+    Since In, `SELECT id FROM cameras ... LIMIT 1` the 'no camera' case
+    stops silently returning empty data."""
+    def _first():
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id FROM cameras WHERE user_id = %s ORDER BY id LIMIT 1",
+                    (uid, ),
+                )
+        row = cur.fetchone()
+        return row["id"] if row else None
+    cam_id = await run_db(_first)
+    if cam_id is None:
+        raise HTTPException(status_code=404, detail="No camera configured")    
+    return cam_id
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Health check + Prometheus metrics
@@ -769,10 +801,12 @@ async def do_login(
 
 @app.get("/logout")
 async def logout():
+    uid = require_login(request)          # 401 if no valid session
+    
     global _pipelines_booted
     _pipelines_booted = False
     asyncio.create_task(apply_changes([]))  # empty list = teardown only, no startup
-    logger.info("Logout — pipeline teardown triggered")
+    logger.info(f"Logout: uid={uid} — pipeline teardown triggered")
 
     resp = RedirectResponse(url="/", status_code=302)
     resp.delete_cookie(SESSION_COOKIE)
@@ -904,12 +938,15 @@ async def delete_camera(cam_id: int, request: Request):
                 cur.execute("DELETE FROM analytics_hourly WHERE camera_id = %s", (cam_id,))
                 cur.execute("DELETE FROM zone_events WHERE camera_id = %s", (cam_id,))
                 cur.execute("DELETE FROM zones WHERE camera_id = %s", (cam_id,))
-                cur.execute("DELETE FROM embeddings WHERE camera_id = %s", (cam_id,))
+                # embeddings + detections are removed by ON DELETE CASCADE on cameras.
+                # v2 NOTE: this destroys gallery rows captured on this camera, which
+                # degrades Re-ID for the *remaining* cameras. Preserving identity across
+                # camera deletion needs camera_id nullable (or a separate
+                # identity↔camera link table) so gallery rows survive. Tracked as v2 work.
+                
+                # cur.execute("DELETE FROM embeddings WHERE camera_id = %s", (cam_id,))
                 cur.execute("DELETE FROM detections WHERE camera_id = %s", (cam_id,))
-                cur.execute(
-                    "DELETE FROM cameras WHERE id = %s AND user_id = %s",
-                    (cam_id, uid),
-                )
+                cur.execute("DELETE FROM cameras WHERE id = %s AND user_id = %s", (cam_id, uid),)
         return True
 
     try:

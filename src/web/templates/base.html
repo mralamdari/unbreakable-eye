@@ -16,8 +16,9 @@
             {% if logged_in %}
                 <a href="/register">Cameras</a>
                 <a href="/monitor">Monitor</a>
-                <a href="/analysis">Analysis</a>
-                <a href="/chat">Ask AI</a>
+                {# v1: /analysis, /chat and customer views need Re-ID — enable in v2 #}
+                <!-- <a href="/analysis">Analysis</a> -->
+                <!-- <a href="/chat">Ask AI</a> -->
                 <form action="/logout" method="post" class="inline">
                     <button type="submit" class="btn btn-link">Logout</button>
                 </form>

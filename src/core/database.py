@@ -1275,7 +1275,7 @@ def get_conversion_funnel(conn, user_id: int, days: int = 7) -> dict:
 # ─────────────────────────────────────────────────────────────────────────────
 # Phase 3 — Visits (per-customer journey)
 # ─────────────────────────────────────────────────────────────────────────────
-
+        
 def open_or_extend_visit(
     conn,
     customer_id: int,
@@ -1285,16 +1285,21 @@ def open_or_extend_visit(
 ) -> tuple[int, bool]:
     """
     Called on every customer sighting from db_writer. If the customer has an
-    open visit, extend it (update exit_ts + duration). Otherwise close any
-    stale open visit and open a new one.
+    open visit ON THIS CAMERA, extend it. Otherwise close any stale open
+    visit for this camera and open a new one.
+
+    camera_id is part of the open-visit query: a customer seen on two cameras
+    is two visits, not one shared row. Without this, per-camera visit stats
+    and durations are wrong.
 
     Returns (visit_id, is_new_visit).
     """
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT id, entry_ts FROM visits WHERE customer_id = %s AND exit_ts IS NULL "
+            "SELECT id, entry_ts FROM visits "
+            "WHERE customer_id = %s AND camera_id = %s AND exit_ts IS NULL "
             "ORDER BY entry_ts DESC LIMIT 1",
-            (customer_id,),
+            (customer_id, camera_id),
         )
         open_visit = cur.fetchone()
 
@@ -1308,12 +1313,13 @@ def open_or_extend_visit(
             )
             return open_visit["id"], False
 
-        # No open visit — was the last visit recent? If within the gap, the
-        # customer never really left (e.g. tracker glitch); reopen it.
+        # No open visit on this camera — was the last one recent? If within
+        # the gap, the customer never really left (tracker glitch); reopen it.
         cur.execute(
-            "SELECT id, exit_ts, total_detections FROM visits WHERE customer_id = %s "
+            "SELECT id, exit_ts, total_detections FROM visits "
+            "WHERE customer_id = %s AND camera_id = %s "
             "ORDER BY entry_ts DESC LIMIT 1",
-            (customer_id,),
+            (customer_id, camera_id),
         )
         last = cur.fetchone()
         if (last is not None and last["exit_ts"] is not None
@@ -1327,7 +1333,6 @@ def open_or_extend_visit(
             )
             return last["id"], False
 
-        # Brand-new visit
         cur.execute(
             """INSERT INTO visits (customer_id, camera_id, entry_ts, exit_ts,
                                    duration_sec, total_detections)
@@ -1335,7 +1340,7 @@ def open_or_extend_visit(
             (customer_id, camera_id, now, now),
         )
         return cur.fetchone()["id"], True
-
+        
 
 def close_stale_visits(conn, stale_after_sec: float = 1800.0) -> int:
     """
@@ -1346,13 +1351,15 @@ def close_stale_visits(conn, stale_after_sec: float = 1800.0) -> int:
     cutoff = datetime.now().timestamp() - stale_after_sec
     with conn.cursor() as cur:
         cur.execute(
-            """UPDATE visits
-               SET exit_ts = %s, duration_sec = %s - entry_ts
-               WHERE exit_ts IS NULL
-                 AND entry_ts < %s
-                 AND customer_id IN (
-                     SELECT c.id FROM customers c
-                     WHERE c.last_seen < %s
+            """UPDATE visits v
+               SET exit_ts = %s, duration_sec = %s - v.entry_ts
+               WHERE v.exit_ts IS NULL
+                 AND v.entry_ts < %s
+                 AND EXISTS (
+                     SELECT 1 FROM embeddings e
+                     WHERE e.customer_id = v.customer_id
+                       AND e.camera_id   = v.camera_id
+                       AND e.timestamp   < %s
                  )""",
             (cutoff, cutoff, cutoff, cutoff),
         )

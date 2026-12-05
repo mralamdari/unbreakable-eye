@@ -1342,9 +1342,12 @@ def embedder_worker(
         logger.info(f"Loaded {len(zones)} zones for camera {cam_id}")
     else:
         # Fallback: full-frame polygon (current behavior)
+        # zone_ids = [None] — a synthetic full-frame zone has no DB row, and
+        # zone_events.zone_id has an FK to zones(id). Using 0 violated it and
+        # every event was silently dropped by the writer's except block.
         polygons = [np.array([[0,0],[dw,0],[dw,dh],[0,dh]], dtype=np.int32)]
         zones = [sv.PolygonZone(polygon=polygon) for polygon in polygons]
-        zone_ids = [0]
+        zone_ids = [None]
         logger.info(f"No zones for camera {cam_id}, using full-frame fallback")
 
     # Line zones (Phase 2) — entry/exit counting. Loaded alongside area zones;

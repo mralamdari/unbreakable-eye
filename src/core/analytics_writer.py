@@ -128,8 +128,11 @@ def _aggregate_hourly() -> None:
     """
     now = time.time()
     current_hour = math.floor(now / 3600) * 3600
-    # Aggregate up to the last 24 complete hours to backfill gaps
-    hours = [current_hour - (i + 1) * 3600 for i in range(24)]
+    # Backfill window must cover the raw retention period, otherwise any
+    # hour missed while this writer was down is purged unaggregated.
+    from src.core.config import settings as _settings
+    _backfill_hours = max(24, int(_settings.RAW_RETENTION_DAYS) * 24)
+    hours = [current_hour - (i + 1) * 3600 for i in range(_backfill_hours)]
 
     try:
         with write_connection() as conn:

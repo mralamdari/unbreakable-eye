@@ -87,7 +87,13 @@ def db_writer_worker(db_queue, response_queues: dict) -> None:
     while True:
         # Non-blocking archive check every 5 minutes
         now = _time.time()
-        if now - _last_archive_check >= _ARCHIVE_INTERVAL:
+        # Archive is a Re-ID concept — with REID_ENABLED=False the customers
+        # table is empty, so this only burns a DB round trip every 5 min.
+        _reid_on = getattr(
+            __import__("src.core.config", fromlist=["settings"]).settings,
+            "REID_ENABLED", False,
+        )
+        if _reid_on and now - _last_archive_check >= _ARCHIVE_INTERVAL:
             _last_archive_check = now
             try:
                 with get_connection() as conn:
@@ -120,7 +126,7 @@ def _dispatch(typ: str, cmd: tuple, response_queues: dict) -> None:
     """Route one command to the correct handler."""
 
     if typ == "update_customer_last_seen":
-        _, customer_id, now = cmd
+        _, customer_id, now, cam_id = cmd
         logger.debug(f"DB writer: update_customer_last_seen {customer_id}")
         with write_connection() as conn:
             with conn.cursor() as cur:
@@ -139,7 +145,7 @@ def _dispatch(typ: str, cmd: tuple, response_queues: dict) -> None:
             # Phase 3: open/extend the visit row for this sighting
             try:
                 from src.core.database import open_or_extend_visit
-                open_or_extend_visit(conn, customer_id, camera_id=None, now=now)
+                open_or_extend_visit(conn, customer_id, camera_id=cam_id, now=now)
             except Exception as e:
                 logger.warning(f"visit tracking failed for customer {customer_id}: {e}")
 

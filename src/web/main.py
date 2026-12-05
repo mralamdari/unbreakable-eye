@@ -530,6 +530,7 @@ async def require_camera_owner(cam_id: int, uid: int) -> None:
 
     if not await run_db(_check):
         raise HTTPException(status_code=404, detail="Camera not found")
+    
 async def require_zone_owner(zone_id: int, uid: int) -> None:
     """404 unless this zone belongs to one of the user's cameras."""
     def _check():
@@ -798,21 +799,19 @@ async def do_login(
     flash_message(resp, "Invalid credentials", "danger")
     return resp
 
+@app.post("/logout")
+async def logout(request: Request):
+    uid = require_login(request)   # 401 if the session is missing or forged
 
-@app.get("/logout")
-async def logout():
-    uid = require_login(request)          # 401 if no valid session
-    
     global _pipelines_booted
     _pipelines_booted = False
-    asyncio.create_task(apply_changes([]))  # empty list = teardown only, no startup
+    asyncio.create_task(apply_changes([]))  # empty list = teardown only
     logger.info(f"Logout: uid={uid} — pipeline teardown triggered")
 
     resp = RedirectResponse(url="/", status_code=302)
     resp.delete_cookie(SESSION_COOKIE)
     flash_message(resp, "Logged out", "success")
     return resp
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Camera management
@@ -1377,6 +1376,17 @@ async def analysis_dwell(request: Request, zone_id: int | None = None):
                 cam_id = row["id"]
 
                 if zone_id:
+                    # Ownership check lives in SQL so a foreign zone_id
+                    # returns an empty histogram instead of another
+                    # tenant's dwell data.
+                    cur.execute(
+                        """SELECT ze.dwell_seconds FROM zone_events ze
+                           JOIN zones z ON z.id = ze.zone_id
+                           JOIN cameras cam ON cam.id = z.camera_id
+                           WHERE ze.zone_id = %s AND cam.user_id = %s
+                             AND ze.event_type = 'exit' AND ze.dwell_seconds > 0""",
+                        (zone_id, uid),
+                    )
                     cur.execute(
                         """SELECT dwell_seconds FROM zone_events
                            WHERE zone_id = %s AND event_type = 'exit' AND dwell_seconds > 0""",
@@ -1773,6 +1783,8 @@ async def delete_zone_endpoint(zone_id: int, request: Request):
     uid = get_current_user(request)
     if uid is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    
+    await require_zone_owner(zone_id, uid)
 
     def _delete():
         from src.core.database import delete_zone

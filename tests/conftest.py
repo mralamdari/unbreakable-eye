@@ -13,15 +13,6 @@
 #     sys.path.insert(0, _repo_root)
 
 
-
-
-
-
-
-
-
-
-
 import numpy as np
 import onnx
 import onnxruntime as ort
@@ -44,8 +35,9 @@ def inspect_model(model_path):
     graph_inputs = model.graph.input
 
     for inp in graph_inputs:
-        dims = [d.dim_value if d.dim_value > 0 else d.dim_param
-                for d in inp.type.tensor_type.shape.dim]
+        dims = [
+            d.dim_value if d.dim_value > 0 else d.dim_param for d in inp.type.tensor_type.shape.dim
+        ]
         print(f"  Input '{inp.name}': shape={describe_input_shape(dims)}")
 
         # Interpretation
@@ -56,11 +48,15 @@ def inspect_model(model_path):
             if isinstance(batch_dim, str):
                 print("    -> Batch dim is DYNAMIC (symbolic). Batching likely supported.")
             elif batch_dim == 1:
-                print("    -> Batch dim is FIXED to 1. Batching likely NOT supported "
-                      "unless it's an axis you can reinterpret.")
+                print(
+                    "    -> Batch dim is FIXED to 1. Batching likely NOT supported "
+                    "unless it's an axis you can reinterpret."
+                )
             else:
-                print(f"    -> Batch dim is FIXED to {batch_dim}. "
-                      f"Only that exact batch size is supported.")
+                print(
+                    f"    -> Batch dim is FIXED to {batch_dim}. "
+                    f"Only that exact batch size is supported."
+                )
     print()
 
 
@@ -108,6 +104,3 @@ inspect_model(model_path)
 for bs in (1, 2, 4, 8):
     try_batch_inference(model_path, batch_size=bs)
     print()
-
-
-

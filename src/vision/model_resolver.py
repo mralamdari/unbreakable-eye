@@ -17,22 +17,19 @@ import os
 import shutil
 import urllib.request
 from functools import lru_cache
-from typing import Optional
 
 import requests
-from loguru import logger
 from huggingface_hub import hf_hub_download
+from loguru import logger
 
-from src.core.config import settings, ModelType
+from src.core.config import ModelType, settings
 from src.core.exceptions import ModelConfigError, ModelDownloadError, ModelResolutionError
 
 # ── Environment ───────────────────────────────────────────────────────────────
 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-_YOLOX_GITHUB_BASE = (
-    "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/"
-)
+_YOLOX_GITHUB_BASE = "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/"
 _OPENVINO_OMZ_BASE = (
     "https://storage.openvinotoolkit.org/repositories/open_model_zoo/"
     "2023.0/models_bin/1/person-detection-retail-0013"
@@ -41,17 +38,18 @@ _OPENVINO_OMZ_BASE = (
 # Default filename for each architecture — used when MODEL_ID is empty
 _ARCH_DEFAULTS: dict[ModelType, str] = {
     ModelType.ULTRALYTICS: "yolov8n.pt",
-    ModelType.YOLO_ONNX:   "yolov8n.onnx",
-    ModelType.YOLOX:       "yolox_nano.onnx",
-    ModelType.RFDETR:      "rfdetr_r18vd.onnx",
-    ModelType.DFINE:       "dfine_n_coco.onnx",
-    ModelType.OPENVINO:    "person-detection-retail-0013.xml",
+    ModelType.YOLO_ONNX: "yolov8n.onnx",
+    ModelType.YOLOX: "yolox_nano.onnx",
+    ModelType.RFDETR: "rfdetr_r18vd.onnx",
+    ModelType.DFINE: "dfine_n_coco.onnx",
+    ModelType.OPENVINO: "person-detection-retail-0013.xml",
 }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Config parsing — MODEL_ID + MODEL_ARCH → relative local path
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def _default_filename(model_arch: ModelType) -> str:
     """
@@ -68,14 +66,13 @@ def _default_filename(model_arch: ModelType) -> str:
         raise ModelConfigError(
             f"No default filename for architecture '{model_arch.value}'. "
             f"Set MODEL_ID explicitly in .env.",
-            context={"model_arch": model_arch.value,
-                     "known": [m.value for m in ModelType]},
+            context={"model_arch": model_arch.value, "known": [m.value for m in ModelType]},
         )
 
 
 def model_id_provider(
     model_id: str,
-    model_arch: Optional[ModelType],
+    model_arch: ModelType | None,
 ) -> tuple[str, ModelType]:
     """
     Resolve (MODEL_ID, MODEL_ARCH) into a relative model path and concrete arch.
@@ -107,7 +104,7 @@ def model_id_provider(
         """Local folder prefix — HF archs use HF_MODEL_REPONAME, others use arch value."""
         return settings.HF_MODEL_REPONAME if arch in _HF_ARCHS else arch.value
 
-    mid           = (model_id or "").strip()
+    mid = (model_id or "").strip()
     valid_arch_values = {m.value: m for m in ModelType}
 
     # ── Case 1: No MODEL_ID ───────────────────────────────────────────────────
@@ -124,7 +121,7 @@ def model_id_provider(
     if "/" not in mid:
         if mid in valid_arch_values:
             # MODEL_ID="rfdetr" — treat as arch selector
-            arch   = model_arch or valid_arch_values[mid]
+            arch = model_arch or valid_arch_values[mid]
             prefix = _folder_prefix(arch)
             return f"{prefix}/{_default_filename(arch)}", arch
 
@@ -147,7 +144,7 @@ def model_id_provider(
         return f"{prefix}/{filename}", model_arch
 
     if folder in valid_arch_values:
-        arch   = valid_arch_values[folder]
+        arch = valid_arch_values[folder]
         prefix = _folder_prefix(arch)
         return f"{prefix}/{filename}", arch
 
@@ -170,6 +167,7 @@ def model_id_provider(
 # ─────────────────────────────────────────────────────────────────────────────
 # Download helpers — one per source
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def _download_ultralytics(model_id: str, target_onnx_path: str) -> str:
     """
@@ -201,13 +199,13 @@ def _download_ultralytics(model_id: str, target_onnx_path: str) -> str:
     try:
         os.makedirs(os.path.dirname(target_onnx_path), exist_ok=True)
 
-        model       = YOLO(model_id, task="detect")
+        model = YOLO(model_id, task="detect")
         export_args = {
-            "format":   "onnx",
-            "imgsz":    settings.FRAME_SHAPE[:2],  # (H, W) — match pipeline resolution
-            "dynamic":  True,                       # required for predict_batch()
+            "format": "onnx",
+            "imgsz": settings.FRAME_SHAPE[:2],  # (H, W) — match pipeline resolution
+            "dynamic": True,  # required for predict_batch()
             "simplify": True,
-            "opset":    13,
+            "opset": 13,
         }
         exported = model.export(**export_args)
 
@@ -223,7 +221,7 @@ def _download_ultralytics(model_id: str, target_onnx_path: str) -> str:
 
         # Cache the .pt alongside the .onnx for future re-exports
         pt_path = target_onnx_path.replace(".onnx", ".pt")
-        ckpt    = getattr(model, "ckpt_path", None)
+        ckpt = getattr(model, "ckpt_path", None)
         if ckpt and os.path.exists(str(ckpt)):
             try:
                 shutil.copy(str(ckpt), pt_path)
@@ -264,6 +262,7 @@ def _download_ultralytics(model_id: str, target_onnx_path: str) -> str:
 
 REID_MODEL_PATH = os.path.join(settings.BASE_DIR, "models", "osnet", "osnet_ain_x1_0.onnx")
 
+
 def _resolve_reid_model_path() -> str:
     """
     The ReID ONNX model is baked into the image at build time (see Dockerfile).
@@ -285,6 +284,7 @@ def _resolve_reid_model_path() -> str:
         )
     logger.info(f"Using baked-in ReID ONNX: {REID_MODEL_PATH}")
     return REID_MODEL_PATH
+
 
 def _download_yolox_github(url: str, destination: str, timeout: int = 60) -> str:
     """
@@ -311,7 +311,7 @@ def _download_yolox_github(url: str, destination: str, timeout: int = 60) -> str
         with requests.get(url, stream=True, timeout=timeout) as resp:
             resp.raise_for_status()
             total = int(resp.headers.get("content-length", 0))
-            done  = 0
+            done = 0
             counter = 0
             with open(tmp, "wb") as fh:
                 for chunk in resp.iter_content(chunk_size=65_536):
@@ -319,11 +319,11 @@ def _download_yolox_github(url: str, destination: str, timeout: int = 60) -> str
                         fh.write(chunk)
                         done += len(chunk)
                         counter += 1
-                        if total and counter%50==0:
+                        if total and counter % 50 == 0:
                             counter = 0
                             logger.debug(
-                                f"YOLOX download: {done/1024/1024:.1f} MB "
-                                f"/ {total/1024/1024:.1f} MB"
+                                f"YOLOX download: {done / 1024 / 1024:.1f} MB "
+                                f"/ {total / 1024 / 1024:.1f} MB"
                             )
         shutil.move(tmp, destination)
         logger.success(f"YOLOX model downloaded → {destination}")
@@ -370,10 +370,7 @@ def _download_from_hf(
     else:
         subfolder, filename = None, hf_filename
 
-    logger.info(
-        f"Downloading from HF Hub | repo={repo_id} "
-        f"| file={hf_filename}"
-    )
+    logger.info(f"Downloading from HF Hub | repo={repo_id} | file={hf_filename}")
     try:
         downloaded = hf_hub_download(
             repo_id=repo_id,
@@ -424,27 +421,23 @@ def _download_openvino(precision: str, destination_dir: str) -> str:
         ModelDownloadError: If either file cannot be downloaded.
     """
     model_name = "person-detection-retail-0013"
-    files      = [f"{model_name}.xml", f"{model_name}.bin"]
-    base_url   = f"{_OPENVINO_OMZ_BASE}/{precision}"
+    files = [f"{model_name}.xml", f"{model_name}.bin"]
+    base_url = f"{_OPENVINO_OMZ_BASE}/{precision}"
 
     logger.info(
-        f"Downloading OpenVINO model | precision={precision} "
-        f"| destination={destination_dir}"
+        f"Downloading OpenVINO model | precision={precision} | destination={destination_dir}"
     )
     os.makedirs(destination_dir, exist_ok=True)
 
     for filename in files:
-        url       = f"{base_url}/{filename}"
+        url = f"{base_url}/{filename}"
         dest_path = os.path.join(destination_dir, filename)
-        tmp_path  = dest_path + ".part"
+        tmp_path = dest_path + ".part"
 
         logger.info(f"Fetching {url}")
         try:
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "Mozilla/5.0"}
-            )
-            with urllib.request.urlopen(req, timeout=60) as resp, \
-                 open(tmp_path, "wb") as fh:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as fh:
                 fh.write(resp.read())
             shutil.move(tmp_path, dest_path)
             size_kb = os.path.getsize(dest_path) / 1024
@@ -471,6 +464,7 @@ def _download_openvino(precision: str, destination_dir: str) -> str:
 # Main entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 @lru_cache(maxsize=8)
 def resolve_model_path() -> str:
     """
@@ -489,7 +483,7 @@ def resolve_model_path() -> str:
         ModelResolutionError: No download strategy for this architecture,
                               or any other unexpected resolution failure.
     """
-    model_id   = settings.MODEL_ID
+    model_id = settings.MODEL_ID
     model_arch = settings.MODEL_ARCH
 
     # ── 1. Parse settings into a relative path ──────────────────────────────
@@ -499,23 +493,20 @@ def resolve_model_path() -> str:
         raise
 
     logger.debug(
-        f"Resolving model | id={model_id!r} | arch={model_arch.value} "
-        f"| relative={relative_path}"
+        f"Resolving model | id={model_id!r} | arch={model_arch.value} | relative={relative_path}"
     )
 
     # ── 2. Build absolute paths ──────────────────────────────────────────────
-    models_root   = os.path.join(settings.BASE_DIR, "models")
-    model_dir     = os.path.join(models_root, relative_path.rsplit("/", 1)[0])
-    model_file    = os.path.join(models_root, relative_path)
+    models_root = os.path.join(settings.BASE_DIR, "models")
+    model_dir = os.path.join(models_root, relative_path.rsplit("/", 1)[0])
+    model_file = os.path.join(models_root, relative_path)
 
     # HF models nest an extra subfolder (e.g. "onnx/model_quantized.onnx")
-    hf_filename   = settings.HF_MODEL_FILENAME or "onnx/model_quantized.onnx"
+    hf_filename = settings.HF_MODEL_FILENAME or "onnx/model_quantized.onnx"
     hf_model_file = os.path.join(models_root, relative_path, hf_filename)
 
     # OpenVINO needs .xml at a predictable path inside the model dir
-    ov_xml_file   = os.path.join(
-        models_root, relative_path, "person-detection-retail-0013.xml"
-    )
+    ov_xml_file = os.path.join(models_root, relative_path, "person-detection-retail-0013.xml")
 
     os.makedirs(model_dir, exist_ok=True)
 
@@ -538,15 +529,14 @@ def resolve_model_path() -> str:
 
     # ── 4. Download ──────────────────────────────────────────────────────────
     logger.info(
-        f"Model not found locally — downloading | "
-        f"arch={model_arch.value} | id={model_id!r}"
+        f"Model not found locally — downloading | arch={model_arch.value} | id={model_id!r}"
     )
 
     if model_arch in (ModelType.ULTRALYTICS, ModelType.YOLO_ONNX):
         return _download_ultralytics(model_id, model_file)
 
     elif model_arch == ModelType.YOLOX:
-        filename  = os.path.basename(relative_path)
+        filename = os.path.basename(relative_path)
         yolox_url = _YOLOX_GITHUB_BASE + filename
         return _download_yolox_github(yolox_url, model_file)
 
@@ -555,12 +545,9 @@ def resolve_model_path() -> str:
         # The HF repo_id is exactly that: "onnx-community/rfdetr_nano-ONNX"
         # (HF_MODEL_REPONAME / model_name) — already correct because
         # model_id_provider now uses HF_MODEL_REPONAME as the folder prefix.
-        hf_repo_id   = relative_path          # "onnx-community/rfdetr_nano-ONNX"
+        hf_repo_id = relative_path  # "onnx-community/rfdetr_nano-ONNX"
         hf_local_dir = os.path.join(models_root, relative_path)
-        os.makedirs(
-            os.path.join(hf_local_dir, hf_filename.split("/")[0]),
-            exist_ok=True
-        )
+        os.makedirs(os.path.join(hf_local_dir, hf_filename.split("/")[0]), exist_ok=True)
         return _download_from_hf(
             repo_id=hf_repo_id,
             hf_filename=hf_filename,
@@ -571,8 +558,9 @@ def resolve_model_path() -> str:
     elif model_arch == ModelType.OPENVINO:
         # precision comes from MODEL_ID when OpenVINO arch is selected
         # e.g. MODEL_ID=FP16  or  MODEL_ID=FP32
-        precision    = model_id.upper() if model_id.upper() in ("FP32", "FP16", "FP16-INT8") \
-                       else "FP16"
+        precision = (
+            model_id.upper() if model_id.upper() in ("FP32", "FP16", "FP16-INT8") else "FP16"
+        )
         ov_model_dir = os.path.join(models_root, relative_path)
         return _download_openvino(precision, ov_model_dir)
 

@@ -33,8 +33,7 @@ from __future__ import annotations
 import time
 
 import cv2
-
-from gt_store import GroundTruthStore, DetectionRecord
+from gt_store import DetectionRecord, GroundTruthStore
 
 # ID -> class name for your model's label space. Edit this to match
 # whatever the oracle model actually outputs (fill in the rest of your
@@ -59,6 +58,7 @@ def build_oracle_model():
     shape mismatch whenever MODEL_ID pointed at a YOLOv8-layout ONNX.)
     """
     from src.vision.factory import get_detector
+
     return get_detector()
 
 
@@ -127,12 +127,14 @@ def process_video(
                 cls_id = int(dets.class_id[i]) if dets.class_id is not None else -1
                 score = float(dets.confidence[i]) if dets.confidence is not None else None
                 store.ensure_category(cls_id, class_name_for(cls_id))
-                records.append(DetectionRecord(
-                    category_id=cls_id,
-                    bbox_xyxy=(x1, y1, x2, y2),
-                    score=score,
-                    extra={},  # room for model-specific extras later
-                ))
+                records.append(
+                    DetectionRecord(
+                        category_id=cls_id,
+                        bbox_xyxy=(x1, y1, x2, y2),
+                        score=score,
+                        extra={},  # room for model-specific extras later
+                    )
+                )
 
             store.insert_annotations(image_id, src_w, src_h, records)
             written += 1
@@ -143,28 +145,26 @@ def process_video(
             if frame_num % 30 == 0 or frame_num == 1:
                 elapsed = time.time() - t_start
                 fps_proc = frame_num / elapsed if elapsed > 0 else 0.0
-                print(f"  frame {frame_num:>6}/{total}  dets={n:<3}  "
-                      f"processed_fps={fps_proc:.1f}")
+                print(f"  frame {frame_num:>6}/{total}  dets={n:<3}  processed_fps={fps_proc:.1f}")
     finally:
         store.commit()
         store.close()
         cap.release()
 
-    print(f"\nDone. {written} frames written to {db_path} "
-          f"in {time.time() - t_start:.1f}s")
+    print(f"\nDone. {written} frames written to {db_path} in {time.time() - t_start:.1f}s")
 
 
 model = build_oracle_model()
 process_video(
     model=model,
-    video_path='data/cr.mp4',
-    db_path='comparison_outputs/gt_match.db',
+    video_path="data/cr.mp4",
+    db_path="comparison_outputs/gt_match.db",
     frame_stride=1,
     resume=False,
     max_frames=10000,
 )
 
-store = GroundTruthStore('comparison_outputs/gt_match.db')
-store.export_coco_json('comparison_outputs/gt_match.json', video_path='data/cr.mp4')
+store = GroundTruthStore("comparison_outputs/gt_match.db")
+store.export_coco_json("comparison_outputs/gt_match.json", video_path="data/cr.mp4")
 store.close()
 print(f"Also exported COCO JSON -> {'data'}")

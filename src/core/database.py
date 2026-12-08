@@ -26,29 +26,30 @@ Architecture decisions:
 """
 
 import threading
-import numpy as np
-from datetime import datetime
 from contextlib import contextmanager
-from typing import Optional
+from datetime import datetime
 
+import numpy as np
 import psycopg2
-import psycopg2.pool
 import psycopg2.extras
+import psycopg2.pool
 from loguru import logger
 
 from src.core.config import settings
 from src.core.exceptions import DatabaseError
+
 
 # pgvector type adapter for psycopg2 ─────────────────────────────────────────
 # Without this, psycopg2 returns vector columns as raw strings like
 # '[0.1,0.2,...]' instead of Python lists, causing the ValueError in load_cache.
 # We register a lightweight string-parser rather than pulling in the pgvector
 # Python package, so there is no extra dependency.
-def _parse_vector(s, cur=None):   # cur is passed by psycopg2 but unused
+def _parse_vector(s, cur=None):  # cur is passed by psycopg2 but unused
     """Convert a pgvector string '[x,y,...]' to a Python list of floats."""
     if s is None:
         return None
     return [float(v) for v in s.strip("[]").split(",")]
+
 
 def _register_vector_type(conn) -> None:
     """
@@ -66,17 +67,16 @@ def _register_vector_type(conn) -> None:
         # Return silently so the first connection during startup doesn't crash.
         return
     oid = row[0] if isinstance(row, (list, tuple)) else row["oid"]
-    vector_type = psycopg2.extensions.new_type(
-        (oid,), "VECTOR", _parse_vector
-    )
+    vector_type = psycopg2.extensions.new_type((oid,), "VECTOR", _parse_vector)
     psycopg2.extensions.register_type(vector_type, conn)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Connection Pool
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Module-level pool — created once per process by _get_pool() on first use.
-_pool: Optional[psycopg2.pool.ThreadedConnectionPool] = None
+_pool: psycopg2.pool.ThreadedConnectionPool | None = None
 _pool_lock = threading.Lock()
 
 
@@ -93,7 +93,7 @@ def _get_pool() -> psycopg2.pool.ThreadedConnectionPool:
         return _pool
 
     with _pool_lock:
-        if _pool is not None:     # double-checked locking
+        if _pool is not None:  # double-checked locking
             return _pool
 
         dsn = (
@@ -123,7 +123,7 @@ def _get_pool() -> psycopg2.pool.ThreadedConnectionPool:
                 "Failed to create PostgreSQL connection pool",
                 context={
                     "host": settings.POSTGRES_HOST,
-                    "db":   settings.POSTGRES_DB,
+                    "db": settings.POSTGRES_DB,
                     "error": str(e),
                 },
             ) from e
@@ -170,6 +170,7 @@ def write_connection():
             conn.rollback()
             raise
 
+
 @contextmanager
 def read_connection():
     """
@@ -186,6 +187,7 @@ def read_connection():
 # Schema Initialisation
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def init_db() -> None:
     """
     Create all tables and the pgvector extension if they don't exist.
@@ -195,13 +197,11 @@ def init_db() -> None:
     """
     dim = settings.EMBEDDING_DIM
 
-    with write_connection() as conn:
-        with conn.cursor() as cur:
+    with write_connection() as conn, conn.cursor() as cur:
+        # pgvector extension — must be done before any vector columns
+        cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
 
-            # pgvector extension — must be done before any vector columns
-            cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
-
-            cur.execute("""
+        cur.execute("""
                 CREATE TABLE IF NOT EXISTS users (
                     id            BIGSERIAL PRIMARY KEY,
                     username      TEXT UNIQUE NOT NULL,
@@ -209,7 +209,7 @@ def init_db() -> None:
                 )
             """)
 
-            cur.execute("""
+        cur.execute("""
                 CREATE TABLE IF NOT EXISTS cameras (
                     id         BIGSERIAL PRIMARY KEY,
                     user_id    BIGINT NOT NULL REFERENCES users(id),
@@ -218,7 +218,7 @@ def init_db() -> None:
                 )
             """)
 
-            cur.execute("""
+        cur.execute("""
                 CREATE TABLE IF NOT EXISTS customers (
                     id           BIGSERIAL PRIMARY KEY,
                     first_seen   DOUBLE PRECISION NOT NULL,
@@ -228,8 +228,8 @@ def init_db() -> None:
                 )
             """)
 
-            # Main embedding store — vector column for pgvector
-            cur.execute(f"""
+        # Main embedding store — vector column for pgvector
+        cur.execute(f"""
                 CREATE TABLE IF NOT EXISTS embeddings (
                     id          BIGSERIAL PRIMARY KEY,
                     customer_id BIGINT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
@@ -245,23 +245,23 @@ def init_db() -> None:
                 )
             """)
 
-            # HNSW index — fast approximate nearest-neighbour search at query time.
-            # cosine distance (<->) is correct for L2-normalised Re-ID embeddings.
-            # Build after the table exists; IF NOT EXISTS prevents duplicate creation.
-            cur.execute("""
+        # HNSW index — fast approximate nearest-neighbour search at query time.
+        # cosine distance (<->) is correct for L2-normalised Re-ID embeddings.
+        # Build after the table exists; IF NOT EXISTS prevents duplicate creation.
+        cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_embeddings_hnsw
                 ON embeddings
                 USING hnsw (embedding vector_cosine_ops)
                 WITH (m = 16, ef_construction = 64)
             """)
 
-            # Index for per-customer embedding lookups (rolling eviction, analytics)
-            cur.execute("""
+        # Index for per-customer embedding lookups (rolling eviction, analytics)
+        cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_embeddings_customer_id
                 ON embeddings (customer_id)
             """)
 
-            cur.execute("""
+        cur.execute("""
                 CREATE TABLE IF NOT EXISTS detections (
                     id              BIGSERIAL PRIMARY KEY,
                     camera_id       BIGINT NOT NULL REFERENCES cameras(id),
@@ -272,8 +272,8 @@ def init_db() -> None:
                 )
             """)
 
-            # Zone definitions per camera
-            cur.execute("""
+        # Zone definitions per camera
+        cur.execute("""
                 CREATE TABLE IF NOT EXISTS zones (
                     id          BIGSERIAL PRIMARY KEY,
                     camera_id   BIGINT NOT NULL REFERENCES cameras(id) ON DELETE CASCADE,
@@ -285,16 +285,16 @@ def init_db() -> None:
                 )
             """)
 
-            # zone_kind upgrade (Phase 2): 'entry' | 'checkout' | 'queue' |
-            # 'browse' | 'general'. Existing rows default to 'general'.
-            # zone_type stays as the geometric kind ('area' | 'line').
-            cur.execute("""
+        # zone_kind upgrade (Phase 2): 'entry' | 'checkout' | 'queue' |
+        # 'browse' | 'general'. Existing rows default to 'general'.
+        # zone_type stays as the geometric kind ('area' | 'line').
+        cur.execute("""
                 ALTER TABLE zones ADD COLUMN IF NOT EXISTS zone_kind TEXT DEFAULT 'general'
             """)
 
-            # Line-crossing counts per line zone (Phase 2). One row per zone,
-            # updated by the embedder worker; direction is 'in' | 'out'.
-            cur.execute("""
+        # Line-crossing counts per line zone (Phase 2). One row per zone,
+        # updated by the embedder worker; direction is 'in' | 'out'.
+        cur.execute("""
                 CREATE TABLE IF NOT EXISTS line_crossings (
                     id          BIGSERIAL PRIMARY KEY,
                     zone_id     BIGINT NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
@@ -305,20 +305,20 @@ def init_db() -> None:
                     timestamp   DOUBLE PRECISION NOT NULL
                 )
             """)
-            cur.execute("""
+        cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_line_crossings_zone_time
                 ON line_crossings (zone_id, timestamp)
             """)
-            cur.execute("""
+        cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_line_crossings_camera_time
                 ON line_crossings (camera_id, timestamp)
             """)
 
-            # Visits (Phase 3): one row per customer visit. A visit starts when
-            # a known customer is first seen after a >10min gap, and is closed
-            # when (a) the next visit for the same customer opens, or
-            # (b) an hourly housekeeping pass sees no activity for 30min.
-            cur.execute("""
+        # Visits (Phase 3): one row per customer visit. A visit starts when
+        # a known customer is first seen after a >10min gap, and is closed
+        # when (a) the next visit for the same customer opens, or
+        # (b) an hourly housekeeping pass sees no activity for 30min.
+        cur.execute("""
                 CREATE TABLE IF NOT EXISTS visits (
                     id            BIGSERIAL PRIMARY KEY,
                     customer_id   BIGINT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
@@ -330,17 +330,17 @@ def init_db() -> None:
                     total_detections INTEGER DEFAULT 0
                 )
             """)
-            cur.execute("""
+        cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_visits_customer_time
                 ON visits (customer_id, entry_ts)
             """)
-            cur.execute("""
+        cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_visits_open
                 ON visits (customer_id) WHERE exit_ts IS NULL
             """)
 
-            # Zone entry/exit events
-            cur.execute("""
+        # Zone entry/exit events
+        cur.execute("""
                 CREATE TABLE IF NOT EXISTS zone_events (
                     id            BIGSERIAL PRIMARY KEY,
                     zone_id       BIGINT NOT NULL REFERENCES zones(id) ON DELETE CASCADE,
@@ -353,8 +353,8 @@ def init_db() -> None:
                 )
             """)
 
-            # Aggregated analytics (hourly snapshots per camera)
-            cur.execute("""
+        # Aggregated analytics (hourly snapshots per camera)
+        cur.execute("""
                 CREATE TABLE IF NOT EXISTS analytics_hourly (
                     id               BIGSERIAL PRIMARY KEY,
                     camera_id        BIGINT NOT NULL REFERENCES cameras(id),
@@ -368,8 +368,8 @@ def init_db() -> None:
                 )
             """)
 
-            # Raw detection events (retained for RAW_RETENTION_DAYS)
-            cur.execute("""
+        # Raw detection events (retained for RAW_RETENTION_DAYS)
+        cur.execute("""
                 CREATE TABLE IF NOT EXISTS detection_events (
                     id          BIGSERIAL PRIMARY KEY,
                     camera_id   BIGINT NOT NULL REFERENCES cameras(id),
@@ -389,37 +389,37 @@ def init_db() -> None:
                 )
             """)
 
-            # Indexes for analytics queries
-            cur.execute("""
+        # Indexes for analytics queries
+        cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_zone_events_camera_time
                 ON zone_events (camera_id, timestamp)
             """)
-            cur.execute("""
+        cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_detection_events_camera_time
                 ON detection_events (camera_id, timestamp)
             """)
-            cur.execute("""
+        cur.execute("""
                 CREATE INDEX IF NOT EXISTS idx_analytics_hourly_bucket
                 ON analytics_hourly (camera_id, hour_bucket)
             """)
 
-            # Upgrade FK constraints to ON DELETE CASCADE for proper camera deletion
-            # These ALTER TABLE statements are safe to run on every startup
-            _cascade_fks = [
-                ("detections", "detections_camera_id_fkey"),
-                ("zone_events", "zone_events_camera_id_fkey"),
-                ("analytics_hourly", "analytics_hourly_camera_id_fkey"),
-                ("detection_events", "detection_events_camera_id_fkey"),
-            ]
-            for table, fk_name in _cascade_fks:
-                try:
-                    cur.execute(f"ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {fk_name}")
-                    cur.execute(
-                        f"ALTER TABLE {table} ADD CONSTRAINT {fk_name} "
-                        f"FOREIGN KEY (camera_id) REFERENCES cameras(id) ON DELETE CASCADE"
-                    )
-                except Exception:
-                    pass  # constraint may not exist yet or naming differs
+        # Upgrade FK constraints to ON DELETE CASCADE for proper camera deletion
+        # These ALTER TABLE statements are safe to run on every startup
+        _cascade_fks = [
+            ("detections", "detections_camera_id_fkey"),
+            ("zone_events", "zone_events_camera_id_fkey"),
+            ("analytics_hourly", "analytics_hourly_camera_id_fkey"),
+            ("detection_events", "detection_events_camera_id_fkey"),
+        ]
+        for table, fk_name in _cascade_fks:
+            try:
+                cur.execute(f"ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {fk_name}")
+                cur.execute(
+                    f"ALTER TABLE {table} ADD CONSTRAINT {fk_name} "
+                    f"FOREIGN KEY (camera_id) REFERENCES cameras(id) ON DELETE CASCADE"
+                )
+            except Exception:
+                pass  # constraint may not exist yet or naming differs
 
     logger.info("Database schema initialised (PostgreSQL + pgvector)")
 
@@ -432,21 +432,21 @@ def init_db() -> None:
 # persistence and startup hydration.
 
 MAX_EXEMPLARS_PER_CUSTOMER = 12
-SPATIAL_TEMPORAL_PENALTY   = 1.8
-MAX_PIXEL_SPEED            = 250.0
+SPATIAL_TEMPORAL_PENALTY = 1.8
+MAX_PIXEL_SPEED = 250.0
 # ALIVE gate: last_seen fresher than this = customer is live in-frame
-ALIVE_WINDOW = 5 * 60   # seconds
+ALIVE_WINDOW = 5 * 60  # seconds
 # A live customer cannot appear farther than this from her last position
-ALIVE_RADIUS = 150.0 # pixels
+ALIVE_RADIUS = 150.0  # pixels
 
 
 class EmbeddingCache:
     def __init__(self):
-        self.embeddings   = np.empty((0, settings.EMBEDDING_DIM), dtype=np.float32)
-        self.customer_ids = np.empty((0,),                        dtype=np.int64)
-        self.box_sizes    = np.empty((0, 4),                      dtype=np.float32)
-        self._archived    = np.empty((0,),                        dtype=bool)
-        self._lock        = threading.Lock()
+        self.embeddings = np.empty((0, settings.EMBEDDING_DIM), dtype=np.float32)
+        self.customer_ids = np.empty((0,), dtype=np.int64)
+        self.box_sizes = np.empty((0, 4), dtype=np.float32)
+        self._archived = np.empty((0,), dtype=bool)
+        self._lock = threading.Lock()
 
     def load_all(self, conn) -> None:
         """
@@ -466,49 +466,44 @@ class EmbeddingCache:
         if rows:
             # pgvector returns embeddings as Python lists — convert to numpy
             emb_list = [np.array(r["embedding"], dtype=np.float32) for r in rows]
-            self.embeddings   = np.vstack(emb_list).astype(np.float32)
+            self.embeddings = np.vstack(emb_list).astype(np.float32)
             self.customer_ids = np.array([r["customer_id"] for r in rows], dtype=np.int64)
-            self.box_sizes    = np.array(
+            self.box_sizes = np.array(
                 [(r["bbox_w"], r["bbox_h"], r["center_x"], r["center_y"]) for r in rows],
-                dtype=np.float32
+                dtype=np.float32,
             )
-            self._archived    = np.array(
-                [r["archived_at"] is not None for r in rows], dtype=bool
-            )
+            self._archived = np.array([r["archived_at"] is not None for r in rows], dtype=bool)
             logger.info(f"Embedding cache loaded: {len(rows)} embeddings")
         else:
-            self.embeddings   = np.empty((0, settings.EMBEDDING_DIM), dtype=np.float32)
-            self.customer_ids = np.empty((0,),                        dtype=np.int64)
-            self.box_sizes    = np.empty((0, 4),                      dtype=np.float32)
-            self._archived    = np.empty((0,),                        dtype=bool)
+            self.embeddings = np.empty((0, settings.EMBEDDING_DIM), dtype=np.float32)
+            self.customer_ids = np.empty((0,), dtype=np.int64)
+            self.box_sizes = np.empty((0, 4), dtype=np.float32)
+            self._archived = np.empty((0,), dtype=bool)
             logger.info("Embedding cache empty — no embeddings in DB yet")
 
     def add(
         self,
-        embedding:  np.ndarray,
+        embedding: np.ndarray,
         customer_id: int,
-        bbox_w:     float,
-        bbox_h:     float,
-        center_x:   float,
-        center_y:   float,
-        archived:   bool = False,
+        bbox_w: float,
+        bbox_h: float,
+        center_x: float,
+        center_y: float,
+        archived: bool = False,
     ) -> None:
         """Thread-safe append of a new embedding row."""
         emb = embedding.astype(np.float32).flatten()
         with self._lock:
             if self.embeddings.shape[0] == 0:
-                self.embeddings   = emb.reshape(1, -1)
+                self.embeddings = emb.reshape(1, -1)
                 self.customer_ids = np.array([customer_id], dtype=np.int64)
-                self.box_sizes    = np.array([[bbox_w, bbox_h, center_x, center_y]],
-                                            dtype=np.float32)
-                self._archived    = np.array([archived], dtype=bool)
+                self.box_sizes = np.array([[bbox_w, bbox_h, center_x, center_y]], dtype=np.float32)
+                self._archived = np.array([archived], dtype=bool)
             else:
-                self.embeddings   = np.vstack([self.embeddings, emb])
+                self.embeddings = np.vstack([self.embeddings, emb])
                 self.customer_ids = np.append(self.customer_ids, customer_id)
-                self.box_sizes    = np.vstack(
-                    [self.box_sizes, [bbox_w, bbox_h, center_x, center_y]]
-                )
-                self._archived    = np.append(self._archived, archived)
+                self.box_sizes = np.vstack([self.box_sizes, [bbox_w, bbox_h, center_x, center_y]])
+                self._archived = np.append(self._archived, archived)
 
     def get_snapshot(self):
         """Return (embeddings, customer_ids, box_sizes) — consistent view."""
@@ -540,8 +535,8 @@ class EmbeddingCache:
 
 
 # Module-level singletons — unchanged from SQLite version
-embedding_cache  = EmbeddingCache()
-last_seen_time   = {}
+embedding_cache = EmbeddingCache()
+last_seen_time = {}
 last_seen_camera = {}
 last_seen_center = {}
 
@@ -554,14 +549,15 @@ def load_cache(conn) -> None:
 # Real-Time Matching — unchanged from SQLite (pure numpy, no DB)
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def fast_match(
     query_emb,
-    current_cam_id = None,
-    center_point   = None,
-    now            = None,
-    bbox_w         = None,
-    bbox_h         = None,
-    exclude_ids    = None,
+    current_cam_id=None,
+    center_point=None,
+    now=None,
+    bbox_w=None,
+    bbox_h=None,
+    exclude_ids=None,
 ):
     """
     Match a query embedding against the in-memory cache.
@@ -607,30 +603,30 @@ def fast_match(
     if current_cam_id is not None and center_point is not None and now is not None:
         prev_times = np.fromiter(
             (last_seen_time.get(int(c), now) for c in cids),
-            dtype=np.float64, count=N,
+            dtype=np.float64,
+            count=N,
         )
         prev_cams = np.fromiter(
             (last_seen_camera.get(int(c), current_cam_id) for c in cids),
-            dtype=np.int64, count=N,
+            dtype=np.int64,
+            count=N,
         )
-        sentinel    = np.array([0.0, 0.0], dtype=np.float32)
-        prev_centers = np.stack(
-            [last_seen_center.get(int(c), sentinel) for c in cids]
-        )
+        sentinel = np.array([0.0, 0.0], dtype=np.float32)
+        prev_centers = np.stack([last_seen_center.get(int(c), sentinel) for c in cids])
 
-        has_history  = prev_times < now
-        diff_cam     = prev_cams != current_cam_id
-        apply_mask   = has_history & diff_cam
+        has_history = prev_times < now
+        diff_cam = prev_cams != current_cam_id
+        apply_mask = has_history & diff_cam
 
         if np.any(apply_mask):
             dt = np.maximum(now - prev_times[apply_mask], 1e-3)
             cp = np.array(center_point, dtype=np.float32)
             sd = np.linalg.norm(prev_centers[apply_mask] - cp, axis=1)
 
-            excess        = np.maximum(sd / dt - settings.SOFT_SPEED_THRESHOLD, 0.0)
+            excess = np.maximum(sd / dt - settings.SOFT_SPEED_THRESHOLD, 0.0)
             speed_penalty = settings.LAMBDA_SPATIAL * excess
-            time_weight   = 1.0 / (dt + 1.0)
-            dist_penalty  = settings.LAMBDA_DISTANCE * sd * time_weight
+            time_weight = 1.0 / (dt + 1.0)
+            dist_penalty = settings.LAMBDA_DISTANCE * sd * time_weight
             spatial_cost[apply_mask] = speed_penalty + dist_penalty
 
         # SAME-camera spatial cost — soft penalty instead of hard gate.
@@ -663,7 +659,7 @@ def fast_match(
             # "Live" means physically present RIGHT NOW — a few seconds, not
             # minutes. ALIVE_WINDOW (5 min) is for the archive system; this is
             # a separate, much shorter window.
-            LIVE_WINDOW = 5.0   # seconds
+            LIVE_WINDOW = 5.0  # seconds
             live = dt_alive <= LIVE_WINDOW
             proximity_penalty = np.where(
                 live,
@@ -671,7 +667,8 @@ def fast_match(
                 0.0,
             )
             spatial_cost[same_cam_mask] = np.maximum(
-                spatial_cost[same_cam_mask], speed_penalty + proximity_penalty)
+                spatial_cost[same_cam_mask], speed_penalty + proximity_penalty
+            )
 
     # ── 3. Size consistency gate ──────────────────────────────────────────────
     size_penalty_mask = np.zeros(N, dtype=bool)
@@ -679,28 +676,24 @@ def fast_match(
     if bbox_w is not None and bbox_h is not None and box_sizes.shape[1] >= 2:
         stored_w = box_sizes[:, 0]
         stored_h = box_sizes[:, 1]
-        valid    = (stored_w > 0) & (stored_h > 0)
+        valid = (stored_w > 0) & (stored_h > 0)
 
         ratio_w = np.ones(N, dtype=np.float32)
         ratio_h = np.ones(N, dtype=np.float32)
-        ratio_w[valid] = (
-            np.maximum(bbox_w, stored_w[valid]) / np.minimum(bbox_w, stored_w[valid])
-        )
-        ratio_h[valid] = (
-            np.maximum(bbox_h, stored_h[valid]) / np.minimum(bbox_h, stored_h[valid])
-        )
+        ratio_w[valid] = np.maximum(bbox_w, stored_w[valid]) / np.minimum(bbox_w, stored_w[valid])
+        ratio_h[valid] = np.maximum(bbox_h, stored_h[valid]) / np.minimum(bbox_h, stored_h[valid])
         gate = settings.SIZE_RATIO_GATE
         size_penalty_mask = valid & ((ratio_w > gate) | (ratio_h > gate))
 
     # ── 4. Select best candidate ──────────────────────────────────────────────
     total = raw_dists + spatial_cost
     total_gated = np.where(size_penalty_mask, np.inf, total)
-    best_idx    = np.argmin(total_gated)
-    best_score  = float(total_gated[best_idx])
+    best_idx = np.argmin(total_gated)
+    best_score = float(total_gated[best_idx])
 
     if best_score < settings.REID_THRESHOLD:
         cid = int(cids[best_idx])
-        last_seen_time[cid]   = now
+        last_seen_time[cid] = now
         last_seen_camera[cid] = current_cam_id
         last_seen_center[cid] = np.array(center_point, dtype=np.float32)
         return cid, best_score
@@ -713,29 +706,28 @@ def fast_match(
     # the position anchor is strong. This is tighter than tier 2 (smaller
     # radius, shorter window) so it fires first and more often for the
     # common "bent in place" case.
-    SPATIAL_ANCHOR_RADIUS = 150.0   # px — person hasn't moved far
-    SPATIAL_ANCHOR_WINDOW = 10.0    # s  — recent enough to be the same person
-    SPATIAL_ANCHOR_MULT = 1.2       # threshold multiplier (0.50 -> 0.60)
+    SPATIAL_ANCHOR_RADIUS = 150.0  # px — person hasn't moved far
+    SPATIAL_ANCHOR_WINDOW = 10.0  # s  — recent enough to be the same person
+    SPATIAL_ANCHOR_MULT = 1.2  # threshold multiplier (0.50 -> 0.60)
     anchor_threshold = settings.REID_THRESHOLD * SPATIAL_ANCHOR_MULT
 
-    if (best_score < anchor_threshold
-            and current_cam_id is not None and center_point is not None):
+    if best_score < anchor_threshold and current_cam_id is not None and center_point is not None:
         cid = int(cids[best_idx])
-        prev_t   = last_seen_time.get(cid, 0.0)
+        prev_t = last_seen_time.get(cid, 0.0)
         prev_cam = last_seen_camera.get(cid, None)
         prev_ctr = last_seen_center.get(cid, None)
 
         if prev_cam == current_cam_id and prev_ctr is not None:
             dt = now - prev_t
-            moved = float(np.linalg.norm(
-                np.array(center_point, dtype=np.float32) - prev_ctr))
+            moved = float(np.linalg.norm(np.array(center_point, dtype=np.float32) - prev_ctr))
             if 0 < dt <= SPATIAL_ANCHOR_WINDOW and moved <= SPATIAL_ANCHOR_RADIUS:
-                last_seen_time[cid]   = now
+                last_seen_time[cid] = now
                 last_seen_camera[cid] = current_cam_id
                 last_seen_center[cid] = np.array(center_point, dtype=np.float32)
                 logger.debug(
                     f"Spatial anchor re-acquired customer {cid} "
-                    f"(dist={best_score:.3f}, moved={moved:.0f}px, dt={dt:.1f}s)")
+                    f"(dist={best_score:.3f}, moved={moved:.0f}px, dt={dt:.1f}s)"
+                )
                 return cid, best_score
 
     # Tier 2: loose re-acquisition with plausibility gate (DeepStream-style
@@ -747,20 +739,18 @@ def fast_match(
     # claims her — that's what separates "same person turned around" from
     # "different person, similar clothes".
     loose_threshold = settings.REID_THRESHOLD * 1.35
-    if (best_score < loose_threshold
-            and current_cam_id is not None and center_point is not None):
+    if best_score < loose_threshold and current_cam_id is not None and center_point is not None:
         cid = int(cids[best_idx])
-        prev_t   = last_seen_time.get(cid, 0.0)
+        prev_t = last_seen_time.get(cid, 0.0)
         prev_cam = last_seen_camera.get(cid, None)
         prev_ctr = last_seen_center.get(cid, None)
 
         dt = now - prev_t
-        same_cam = (prev_cam == current_cam_id)
+        same_cam = prev_cam == current_cam_id
         if same_cam and 0 < dt <= 30 and prev_ctr is not None:
-            moved = float(np.linalg.norm(
-                np.array(center_point, dtype=np.float32) - prev_ctr))
+            moved = float(np.linalg.norm(np.array(center_point, dtype=np.float32) - prev_ctr))
             if moved <= 600.0:
-                last_seen_time[cid]   = now
+                last_seen_time[cid] = now
                 last_seen_camera[cid] = current_cam_id
                 last_seen_center[cid] = np.array(center_point, dtype=np.float32)
                 return cid, best_score
@@ -781,18 +771,19 @@ def fast_min_dist_to_customer(query_emb: np.ndarray, customer_id: int) -> float:
 # Persistence — store_embedding
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def store_embedding(
     conn,
-    customer_id:   int,
-    camera_id:     int,
-    embedding:     np.ndarray,
-    timestamp:     float  = None,
-    center_point          = None,
-    bbox_w:        float  = 0.0,
-    bbox_h:        float  = 0.0,
-    quality_score: float  = 0.0,
-    track_id:      int    = -1,
-    ema_alpha:     float  = 0.0,
+    customer_id: int,
+    camera_id: int,
+    embedding: np.ndarray,
+    timestamp: float | None = None,
+    center_point=None,
+    bbox_w: float = 0.0,
+    bbox_h: float = 0.0,
+    quality_score: float = 0.0,
+    track_id: int = -1,
+    ema_alpha: float = 0.0,
 ) -> int:
     """
     Persist one embedding to PostgreSQL and update the in-memory cache.
@@ -821,7 +812,7 @@ def store_embedding(
     if timestamp is None:
         timestamp = datetime.now().timestamp()
 
-    center_x, center_y = (center_point if center_point is not None else (0.0, 0.0))
+    center_x, center_y = center_point if center_point is not None else (0.0, 0.0)
 
     # EMA: blend new embedding with the customer's existing centroid — but
     # ONLY for small jitter (noise, slight pose shift). When the new pose is
@@ -857,10 +848,16 @@ def store_embedding(
             RETURNING id
             """,
             (
-                customer_id, camera_id, emb_list, timestamp,
-                float(center_x), float(center_y),
-                float(bbox_w), float(bbox_h),
-                float(quality_score), int(track_id),
+                customer_id,
+                camera_id,
+                emb_list,
+                timestamp,
+                float(center_x),
+                float(center_y),
+                float(bbox_w),
+                float(bbox_h),
+                float(quality_score),
+                int(track_id),
             ),
         )
         embedding_id = cur.fetchone()["id"]
@@ -913,7 +910,7 @@ def _evict_excess_embeddings(conn, customer_id: int) -> None:
     embs_n = embs / (norms + 1e-8)
 
     centroid = embs_n.mean(axis=0)
-    centroid /= (np.linalg.norm(centroid) + 1e-8)
+    centroid /= np.linalg.norm(centroid) + 1e-8
 
     # isolation = how far this embedding is from the centroid (pose diversity)
     isolation = np.linalg.norm(embs_n - centroid, axis=1)
@@ -956,11 +953,12 @@ def _evict_excess_embeddings(conn, customer_id: int) -> None:
 # Analytics queries — use pgvector for KNN search
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def find_matching_person(
     conn,
     query_embedding: np.ndarray,
     top_k: int = 5,
-) -> Optional[int]:
+) -> int | None:
     """
     Find the closest customer to query_embedding using pgvector HNSW index.
 
@@ -1033,6 +1031,7 @@ def purge_old_embeddings(conn, days: int = 30) -> int:
 # Analytics retention
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def purge_old_detection_events(conn, days: int = 7) -> int:
     """Delete raw detection events older than *days* days."""
     cutoff = datetime.now().timestamp() - days * 86_400
@@ -1070,6 +1069,7 @@ def purge_old_zone_events(conn, days: int = 30) -> int:
 # Zone CRUD
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def get_zones_for_camera(conn, camera_id: int) -> list:
     """Return all zones for a camera."""
     with conn.cursor() as cur:
@@ -1082,20 +1082,35 @@ def get_zones_for_camera(conn, camera_id: int) -> list:
         return [dict(r) for r in cur.fetchall()]
 
 
-def create_zone(conn, camera_id: int, name: str, polygon: list,
-                zone_type: str = "area", color: str = "#4f8cff",
-                zone_kind: str = "general") -> int:
+def create_zone(
+    conn,
+    camera_id: int,
+    name: str,
+    polygon: list,
+    zone_type: str = "area",
+    color: str = "#4f8cff",
+    zone_kind: str = "general",
+) -> int:
     """Insert a new zone and return its id."""
     import json
+
     with conn.cursor() as cur:
         cur.execute(
             """INSERT INTO zones (camera_id, name, polygon, zone_type, color,
                                   zone_kind, created_at)
                VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s) RETURNING id""",
-            (camera_id, name, json.dumps(polygon), zone_type, color,
-             zone_kind, datetime.now().timestamp()),
+            (
+                camera_id,
+                name,
+                json.dumps(polygon),
+                zone_type,
+                color,
+                zone_kind,
+                datetime.now().timestamp(),
+            ),
         )
         return cur.fetchone()["id"]
+
 
 def seed_entrance_line(conn, camera_id: int) -> int | None:
     """Create a default entrance counting line for a camera if it has none.
@@ -1111,13 +1126,15 @@ def seed_entrance_line(conn, camera_id: int) -> int | None:
         if cur.fetchone() is not None:
             return None
         return create_zone(
-            conn, camera_id,
+            conn,
+            camera_id,
             name="Entrance",
             polygon=[[0.2, 0.85], [0.8, 0.85]],  # horizontal, near frame bottom
             zone_type="line",
-            color="#22c55e",                     # green = counting line (areas are blue)
+            color="#22c55e",  # green = counting line (areas are blue)
             zone_kind="entry",
         )
+
 
 def delete_zone(conn, zone_id: int) -> bool:
     """Delete a zone by id. Returns True if it existed."""
@@ -1129,6 +1146,7 @@ def delete_zone(conn, zone_id: int) -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 # Phase 2 — Line-crossing (entry/exit) + conversion
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def record_line_crossing(
     conn,
@@ -1152,10 +1170,14 @@ def record_line_crossing(
         return cur.fetchone()["id"]
 
 
-def get_entry_exit_counts(conn, user_id: int, days: int = 7,
-                          cam_id: int | None = None,
-                          zone_id: int | None = None,
-                          today: bool = False) -> dict:
+def get_entry_exit_counts(
+    conn,
+    user_id: int,
+    days: int = 7,
+    cam_id: int | None = None,
+    zone_id: int | None = None,
+    today: bool = False,
+) -> dict:
     """
     Entry/exit counts from line zones for the user's cameras.
     Optional cam_id/zone_id narrow the count to one camera or one
@@ -1164,8 +1186,7 @@ def get_entry_exit_counts(conn, user_id: int, days: int = 7,
     Returns totals + per-day breakdown + net occupancy flow.
     """
     if today:
-        cutoff = datetime.now().replace(
-            hour=0, minute=0, second=0, microsecond=0).timestamp()
+        cutoff = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     else:
         cutoff = datetime.now().timestamp() - days * 86_400
 
@@ -1201,13 +1222,16 @@ def get_entry_exit_counts(conn, user_id: int, days: int = 7,
             tuple(params),
         )
         daily = [
-            {"day": r["day"].isoformat() if hasattr(r["day"], "isoformat") else str(r["day"]),
-             "entries": int(r["entries"]), "exits": int(r["exits"])}
+            {
+                "day": r["day"].isoformat() if hasattr(r["day"], "isoformat") else str(r["day"]),
+                "entries": int(r["entries"]),
+                "exits": int(r["exits"]),
+            }
             for r in cur.fetchall()
         ]
 
     entries = int(totals.get("entries") or 0)
-    exits   = int(totals.get("exits")   or 0)
+    exits = int(totals.get("exits") or 0)
     return {
         "entries": entries,
         "exits": exits,
@@ -1264,18 +1288,19 @@ def get_conversion_funnel(conn, user_id: int, days: int = 7) -> dict:
 
     rate = (reached_checkout / entered_identified) if entered_identified > 0 else 0.0
     return {
-        "entered_all":         entered_all,
-        "entered_identified":  entered_identified,
-        "reached_checkout":    reached_checkout,
-        "conversion_rate":     round(rate, 4),
-        "days":                days,
+        "entered_all": entered_all,
+        "entered_identified": entered_identified,
+        "reached_checkout": reached_checkout,
+        "conversion_rate": round(rate, 4),
+        "days": days,
     }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Phase 3 — Visits (per-customer journey)
 # ─────────────────────────────────────────────────────────────────────────────
-        
+
+
 def open_or_extend_visit(
     conn,
     customer_id: int,
@@ -1322,8 +1347,11 @@ def open_or_extend_visit(
             (customer_id, camera_id),
         )
         last = cur.fetchone()
-        if (last is not None and last["exit_ts"] is not None
-                and now - last["exit_ts"] < visit_gap_sec):
+        if (
+            last is not None
+            and last["exit_ts"] is not None
+            and now - last["exit_ts"] < visit_gap_sec
+        ):
             cur.execute(
                 """UPDATE visits
                    SET exit_ts = %s, duration_sec = %s - entry_ts,
@@ -1340,7 +1368,7 @@ def open_or_extend_visit(
             (customer_id, camera_id, now, now),
         )
         return cur.fetchone()["id"], True
-        
+
 
 def close_stale_visits(conn, stale_after_sec: float = 1800.0) -> int:
     """
@@ -1427,21 +1455,22 @@ def get_visit_stats(conn, user_id: int, days: int = 30) -> dict:
         )
         row = dict(cur.fetchone() or {})
 
-    total   = int(row.get("total_visits") or 0)
+    total = int(row.get("total_visits") or 0)
     bounces = int(row.get("bounces") or 0)
     return {
-        "total_visits":   total,
-        "avg_duration":   round(float(row.get("avg_duration") or 0), 1),
-        "bounce_rate":    round(bounces / total, 4) if total > 0 else 0.0,
+        "total_visits": total,
+        "avg_duration": round(float(row.get("avg_duration") or 0), 1),
+        "bounce_rate": round(bounces / total, 4) if total > 0 else 0.0,
         "unique_visitors": int(row.get("unique_visitors") or 0),
         "long_visits_10m": int(row.get("long_visits") or 0),
-        "days":           days,
+        "days": days,
     }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Analytics queries (implementing the stubs in analysis.py)
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def get_footfall(conn, camera_id: int, interval: str = "hour", days: int = 7) -> list:
     """Time-bucketed footfall counts from analytics_hourly."""
@@ -1513,6 +1542,7 @@ def get_repeat_visitors(conn, camera_id: int, days: int = 30) -> dict:
 # Phase 1 — Shopkeeper Analytics Panel
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def get_vip_customers(conn, user_id: int, limit: int = 10, days: int = 90) -> list:
     """
     Top N most-frequent customers for this user (across all their cameras),
@@ -1574,10 +1604,10 @@ def get_loyalty_metrics(conn, user_id: int, days: int = 30) -> dict:
             (user_id, cutoff),
         )
         row = cur.fetchone() or {}
-        unique   = int(row.get("unique_customers")   or 0)
-        new      = int(row.get("new_visitors")       or 0)
-        ret      = int(row.get("return_visitors")    or 0)
-        avg_ret  = float(row.get("avg_visits_returners") or 0.0)
+        unique = int(row.get("unique_customers") or 0)
+        new = int(row.get("new_visitors") or 0)
+        ret = int(row.get("return_visitors") or 0)
+        avg_ret = float(row.get("avg_visits_returners") or 0.0)
 
         # Average days between visits: derived from first/last + total_visits.
         # c.first_seen / c.last_seen are unix-epoch DOUBLE PRECISION — the
@@ -1599,11 +1629,11 @@ def get_loyalty_metrics(conn, user_id: int, days: int = 30) -> dict:
 
         retention = (ret / unique) if unique > 0 else 0.0
         return {
-            "unique_customers":       unique,
-            "new_visitors":           new,
-            "return_visitors":        ret,
-            "retention_rate":         round(retention, 4),
-            "avg_visits_returners":   round(avg_ret, 2),
+            "unique_customers": unique,
+            "new_visitors": new,
+            "return_visitors": ret,
+            "retention_rate": round(retention, 4),
+            "avg_visits_returners": round(avg_ret, 2),
             "avg_days_between_visits": round(avg_days, 2),
         }
 
@@ -1673,13 +1703,21 @@ def get_customer_detail(conn, user_id: int, customer_id: int) -> dict | None:
         rows = list(cur.fetchall())
         sessions: list[dict] = []
         if rows:
-            cur_session = {"start": rows[0]["timestamp"], "end": rows[0]["timestamp"],
-                           "frames": 1, "camera_id": rows[0]["camera_id"]}
+            cur_session = {
+                "start": rows[0]["timestamp"],
+                "end": rows[0]["timestamp"],
+                "frames": 1,
+                "camera_id": rows[0]["camera_id"],
+            }
             for r in rows[1:]:
                 if cur_session["end"] - r["timestamp"] > 600:  # 10min gap
                     sessions.append(cur_session)
-                    cur_session = {"start": r["timestamp"], "end": r["timestamp"],
-                                   "frames": 1, "camera_id": r["camera_id"]}
+                    cur_session = {
+                        "start": r["timestamp"],
+                        "end": r["timestamp"],
+                        "frames": 1,
+                        "camera_id": r["camera_id"],
+                    }
                 else:
                     cur_session["start"] = r["timestamp"]
                     cur_session["frames"] += 1
@@ -1712,7 +1750,7 @@ def get_live_state(conn, user_id: int, active_window_sec: int = 120) -> dict:
         )
         r = cur.fetchone() or {}
         unique_tracked = int(r.get("unique_tracked") or 0)
-        identified     = int(r.get("identified")      or 0)
+        identified = int(r.get("identified") or 0)
 
         cur.execute(
             """SELECT COUNT(DISTINCT de.customer_id) AS n
@@ -1727,17 +1765,17 @@ def get_live_state(conn, user_id: int, active_window_sec: int = 120) -> dict:
         distinct_today = int(r2.get("n") or 0)
 
     return {
-        "unique_tracked_now":      unique_tracked,
-        "identified_now":          identified,
-        "unknown_now":             max(unique_tracked - identified, 0),
+        "unique_tracked_now": unique_tracked,
+        "identified_now": identified,
+        "unknown_now": max(unique_tracked - identified, 0),
         "distinct_customers_today": distinct_today,
-        "active_window_sec":       active_window_sec,
+        "active_window_sec": active_window_sec,
     }
 
 
 def min_distance_to_customer(
     conn,
-    customer_id:     int,
+    customer_id: int,
     query_embedding: np.ndarray,
 ) -> float:
     """
@@ -1762,10 +1800,12 @@ def min_distance_to_customer(
 # Telegram report helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def get_summary_report(conn, camera_id: int) -> dict:
     """Build summary dict for Telegram daily/weekly reports."""
     import time as _time
     from datetime import datetime
+
     now = _time.time()
     # Use LOCAL timezone for "today" boundary, not UTC
     local_now = datetime.now()
@@ -1774,41 +1814,53 @@ def get_summary_report(conn, camera_id: int) -> dict:
     week_start = today_start - 7 * 86400
 
     with conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(
+            """
             SELECT COALESCE(SUM(unique_visitors), 0) AS visitors,
                    COALESCE(SUM(total_detections), 0) AS detections
             FROM analytics_hourly
             WHERE camera_id = %s AND hour_bucket >= %s
-        """, (camera_id, today_start))
+        """,
+            (camera_id, today_start),
+        )
         today = dict(cur.fetchone())
 
         # Fallback: if analytics_hourly has no today data, count from detection_events
         if today["visitors"] == 0:
-            cur.execute("""
+            cur.execute(
+                """
                 SELECT COUNT(DISTINCT tracker_id) AS visitors,
                        COUNT(*) AS detections
                 FROM detection_events
                 WHERE camera_id = %s AND timestamp >= %s
-            """, (camera_id, today_start))
+            """,
+                (camera_id, today_start),
+            )
             fallback = dict(cur.fetchone())
             if fallback["visitors"] > 0:
                 today = fallback
 
-        cur.execute("""
+        cur.execute(
+            """
             SELECT COUNT(DISTINCT tracker_id) AS cnt
             FROM detection_events
             WHERE camera_id = %s AND timestamp > %s
-        """, (camera_id, now - 300))
+        """,
+            (camera_id, now - 300),
+        )
         active_now = cur.fetchone()["cnt"]
 
-        cur.execute("""
+        cur.execute(
+            """
             SELECT COALESCE(SUM(unique_visitors), 0) AS visitors,
                    COALESCE(SUM(total_detections), 0) AS detections,
                    COALESCE(AVG(avg_dwell_secs), 0) AS avg_dwell,
                    COALESCE(MAX(peak_occupancy), 0) AS max_occupancy
             FROM analytics_hourly
             WHERE camera_id = %s AND hour_bucket >= %s
-        """, (camera_id, week_start))
+        """,
+            (camera_id, week_start),
+        )
         week = dict(cur.fetchone())
 
     return {
@@ -1848,14 +1900,16 @@ def get_multi_camera_summary(conn) -> dict:
 
     for cam in cameras:
         summary = get_summary_report(conn, cam["id"])
-        result_cameras.append({
-            "id": cam["id"],
-            "name": cam["name"],
-            "today": summary.get("today", {}),
-            "week": summary.get("week", {}),
-            "active_now": summary.get("active_now", 0),
-            "zones": summary.get("zones", []),
-        })
+        result_cameras.append(
+            {
+                "id": cam["id"],
+                "name": cam["name"],
+                "today": summary.get("today", {}),
+                "week": summary.get("week", {}),
+                "active_now": summary.get("active_now", 0),
+                "zones": summary.get("zones", []),
+            }
+        )
         totals_today["visitors"] += summary.get("today", {}).get("visitors", 0) or 0
         totals_today["detections"] += summary.get("today", {}).get("detections", 0) or 0
         totals_week["visitors"] += summary.get("week", {}).get("visitors", 0) or 0
@@ -1882,15 +1936,19 @@ def get_multi_camera_summary(conn) -> dict:
 def get_heatmap_history(conn, camera_id: int, hours: int = 24) -> list:
     """Get detection center points for heatmap generation."""
     import time as _time
+
     cutoff = _time.time() - hours * 3600
     with conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(
+            """
             SELECT center_x, center_y, COUNT(*) AS weight
             FROM detection_events
             WHERE camera_id = %s AND timestamp > %s
               AND center_x IS NOT NULL AND center_y IS NOT NULL
             GROUP BY center_x, center_y
-        """, (camera_id, cutoff))
+        """,
+            (camera_id, cutoff),
+        )
         return [dict(r) for r in cur.fetchall()]
 
 
@@ -1913,9 +1971,11 @@ def archive_stale_customers(conn, inactive_seconds: float = ARCHIVE_INACTIVE_SEC
     Returns the number of newly archived customers.
     """
     import time as _time
+
     cutoff = _time.time() - inactive_seconds
     with conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE customers
             SET archived_at = NOW()
             WHERE archived_at IS NULL
@@ -1926,7 +1986,9 @@ def archive_stale_customers(conn, inactive_seconds: float = ARCHIVE_INACTIVE_SEC
                   HAVING MAX(timestamp) < %s
               )
             RETURNING id
-        """, (cutoff, cutoff))
+        """,
+            (cutoff, cutoff),
+        )
         archived = cur.fetchall()
         # Mark archived in the in-memory cache too
         for row in archived:
@@ -1940,7 +2002,8 @@ def get_archived_customers(conn, limit: int = 1000) -> list[dict]:
     Each dict has: id, first_seen, last_seen, total_visits, centroid (list[float]).
     """
     with conn.cursor() as cur:
-        cur.execute("""
+        cur.execute(
+            """
             SELECT
                 c.id,
                 c.first_seen,
@@ -1955,18 +2018,22 @@ def get_archived_customers(conn, limit: int = 1000) -> list[dict]:
             WHERE c.archived_at IS NOT NULL
             ORDER BY c.archived_at DESC
             LIMIT %s
-        """, (limit,))
+        """,
+            (limit,),
+        )
         rows = cur.fetchall()
         result = []
         for r in rows:
             if r["centroid"] is not None:
-                result.append({
-                    "id": r["id"],
-                    "first_seen": r["first_seen"],
-                    "last_seen": r["last_seen"],
-                    "total_visits": r["total_visits"],
-                    "centroid": np.array(r["centroid"], dtype=np.float32),
-                })
+                result.append(
+                    {
+                        "id": r["id"],
+                        "first_seen": r["first_seen"],
+                        "last_seen": r["last_seen"],
+                        "total_visits": r["total_visits"],
+                        "centroid": np.array(r["centroid"], dtype=np.float32),
+                    }
+                )
         return result
 
 
@@ -1982,38 +2049,53 @@ def merge_archived_customers(
     """
     with conn.cursor() as cur:
         # Move embeddings
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE embeddings SET customer_id = %s WHERE customer_id = %s
-        """, (keep_id, merge_id))
+        """,
+            (keep_id, merge_id),
+        )
 
         # Update visit counts
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE customers
             SET total_visits = total_visits + (
                 SELECT COALESCE(SUM(v.visit_count), 0)
                 FROM visits v WHERE v.customer_id = %s
             )
             WHERE id = %s
-        """, (merge_id, keep_id))
+        """,
+            (merge_id, keep_id),
+        )
 
         # Move visit records
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE visits SET customer_id = %s WHERE customer_id = %s
-        """, (keep_id, merge_id))
+        """,
+            (keep_id, merge_id),
+        )
 
         # Move detection events
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE detection_events SET customer_id = %s WHERE customer_id = %s
-        """, (keep_id, merge_id))
+        """,
+            (keep_id, merge_id),
+        )
 
         # Update keep_id's last_seen to the later of the two
-        cur.execute("""
+        cur.execute(
+            """
             UPDATE customers
             SET last_seen = GREATEST(last_seen, (
                 SELECT last_seen FROM customers WHERE id = %s
             ))
             WHERE id = %s
-        """, (merge_id, keep_id))
+        """,
+            (merge_id, keep_id),
+        )
 
         # Delete the merged customer (cascades to any remaining references)
         cur.execute("DELETE FROM customers WHERE id = %s", (merge_id,))

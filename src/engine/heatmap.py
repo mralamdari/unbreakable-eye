@@ -12,8 +12,10 @@ configurable time window.
 """
 
 import time
+
 import cv2
 import numpy as np
+
 from src.core.config import settings
 
 
@@ -77,7 +79,7 @@ class HeatmapAccumulator:
 
         # Decay factor: HEATMAP_DECAY_RATE^dt
         # With default 0.95 and 30fps: ~0.95^0.033 ≈ 0.9983 per frame (very smooth)
-        decay = settings.HEATMAP_DECAY_RATE ** dt
+        decay = settings.HEATMAP_DECAY_RATE**dt
         self.heatmap *= decay
         self.total_weight *= decay
         self.last_decay_time = now
@@ -109,9 +111,7 @@ class HeatmapAccumulator:
         # Blend: only overlay where there's actual heatmap data
         overlay = frame.copy()
         overlay[mask] = cv2.addWeighted(
-            frame[mask], 1.0 - settings.HEATMAP_OPACITY,
-            colored[mask], settings.HEATMAP_OPACITY,
-            0
+            frame[mask], 1.0 - settings.HEATMAP_OPACITY, colored[mask], settings.HEATMAP_OPACITY, 0
         )
         return overlay
 
@@ -132,6 +132,7 @@ class HeatmapAccumulator:
         """
         try:
             import os
+
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             heatmap_uint8 = self.get_heatmap()
             if heatmap_uint8.max() == 0:
@@ -144,5 +145,6 @@ class HeatmapAccumulator:
             return True
         except Exception as e:
             from loguru import logger
+
             logger.warning(f"heatmap snapshot failed for {path}: {e}")
             return False

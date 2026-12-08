@@ -1,0 +1,8 @@
+- name: Provision and deploy Unbreakable Eye
+  hosts: production
+  become: true
+  vars:
+    compose_files: "-f docker-compose.yml -f docker-compose.prod.yml"
+  roles:
+    - base
+    - app

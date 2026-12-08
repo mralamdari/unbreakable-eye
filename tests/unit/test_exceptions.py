@@ -3,20 +3,22 @@ Tests for the custom exception hierarchy (src/core/exceptions.py).
 
 All exceptions are pure Python — no models, cameras, or GPU needed.
 """
+
 import pytest
+
 from src.core.exceptions import (
-    VisionError,
+    DatabaseError,
+    InferenceError,
+    ModelConfigError,
+    ModelDownloadError,
     ModelLoadError,
     ModelResolutionError,
-    ModelDownloadError,
-    ModelConfigError,
-    PreprocessError,
-    InferenceError,
     PostprocessError,
-    StreamError,
-    SharedMemoryError,
-    DatabaseError,
+    PreprocessError,
     ReIDError,
+    SharedMemoryError,
+    StreamError,
+    VisionError,
 )
 
 
@@ -64,19 +66,22 @@ class TestExceptionHierarchy:
 class TestSpecificExceptions:
     """Check each exception carries correct type info."""
 
-    @pytest.mark.parametrize("exc_cls,expected_name", [
-        (ModelLoadError, "ModelLoadError"),
-        (ModelResolutionError, "ModelResolutionError"),
-        (ModelDownloadError, "ModelDownloadError"),
-        (ModelConfigError, "ModelConfigError"),
-        (PreprocessError, "PreprocessError"),
-        (InferenceError, "InferenceError"),
-        (PostprocessError, "PostprocessError"),
-        (StreamError, "StreamError"),
-        (SharedMemoryError, "SharedMemoryError"),
-        (DatabaseError, "DatabaseError"),
-        (ReIDError, "ReIDError"),
-    ])
+    @pytest.mark.parametrize(
+        "exc_cls,expected_name",
+        [
+            (ModelLoadError, "ModelLoadError"),
+            (ModelResolutionError, "ModelResolutionError"),
+            (ModelDownloadError, "ModelDownloadError"),
+            (ModelConfigError, "ModelConfigError"),
+            (PreprocessError, "PreprocessError"),
+            (InferenceError, "InferenceError"),
+            (PostprocessError, "PostprocessError"),
+            (StreamError, "StreamError"),
+            (SharedMemoryError, "SharedMemoryError"),
+            (DatabaseError, "DatabaseError"),
+            (ReIDError, "ReIDError"),
+        ],
+    )
     def test_exception_name(self, exc_cls, expected_name):
         err = exc_cls("something went wrong")
         assert type(err).__name__ == expected_name

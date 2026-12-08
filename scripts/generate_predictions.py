@@ -42,8 +42,7 @@ import time
 
 import cv2
 import numpy as np
-
-from gt_store import GroundTruthStore, DetectionRecord
+from gt_store import DetectionRecord, GroundTruthStore
 
 CLASS_NAMES = {
     0: "person",
@@ -69,7 +68,7 @@ def _letterbox_frame(frame, dst_h, dst_w, letterbox_params):
     interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
     resized = cv2.resize(frame, (new_w, new_h), interpolation=interp)
     out = np.zeros((dst_h, dst_w, 3), dtype=np.uint8)
-    out[pad_y:pad_y + new_h, pad_x:pad_x + new_w] = resized
+    out[pad_y : pad_y + new_h, pad_x : pad_x + new_w] = resized
     return out
 
 
@@ -87,6 +86,7 @@ def build_production_detector():
     """Your actual production detector, built the same way batched_detector_worker
     builds it. If get_detector() takes args in your codebase, add them here."""
     from src.vision.factory import get_detector
+
     return get_detector()
 
 
@@ -119,12 +119,15 @@ def process_video(
     tracker = None
     if with_tracker:
         import supervision as sv
+
         tracker = sv.ByteTrack(lost_track_buffer=180)  # match embedder_worker's config
 
     print(f"Predictions pass: {video_path}")
     print(f"  {src_w}x{src_h} @ {src_fps:.1f} fps, {total} frames")
     print(f"  Letterboxing to {dst_w}x{dst_h} before detection (matches production reader)")
-    print(f"  DB: {db_path}  (frame_stride={frame_stride}, resume={resume}, tracker={with_tracker})\n")
+    print(
+        f"  DB: {db_path}  (frame_stride={frame_stride}, resume={resume}, tracker={with_tracker})\n"
+    )
 
     store = GroundTruthStore(db_path)
     existing_frames = set(store.get_frame_numbers(video_path)) if resume else set()
@@ -155,7 +158,7 @@ def process_video(
 
             if len(dets) > 0:
                 if dets.class_id is not None:
-                    person_mask = dets.class_id == PERSON_CLASS_ID
+                    pass
                 # keep all classes stored (symmetry with GT script) — filter at compare time
                 native_xyxy = _undo_letterbox_xyxy(dets.xyxy, letterbox_params)
             else:
@@ -165,7 +168,11 @@ def process_video(
                 # Track in inference space (consistent with production), then
                 # undo letterbox on the tracked result for storage.
                 tracked = tracker.update_with_detections(dets)
-                native_xyxy = _undo_letterbox_xyxy(tracked.xyxy, letterbox_params) if len(tracked) > 0 else tracked.xyxy
+                native_xyxy = (
+                    _undo_letterbox_xyxy(tracked.xyxy, letterbox_params)
+                    if len(tracked) > 0
+                    else tracked.xyxy
+                )
                 class_ids = tracked.class_id
                 confidences = tracked.confidence
                 tracker_ids = tracked.tracker_id
@@ -190,12 +197,14 @@ def process_video(
                 score = float(confidences[i]) if confidences is not None else None
                 tid = tracker_ids[i] if with_tracker else None
                 store.ensure_category(cls_id, class_name_for(cls_id))
-                records.append(DetectionRecord(
-                    category_id=cls_id,
-                    bbox_xyxy=(x1, y1, x2, y2),
-                    score=score,
-                    extra={"tracker_id": int(tid)} if tid is not None else {},
-                ))
+                records.append(
+                    DetectionRecord(
+                        category_id=cls_id,
+                        bbox_xyxy=(x1, y1, x2, y2),
+                        score=score,
+                        extra={"tracker_id": int(tid)} if tid is not None else {},
+                    )
+                )
 
             store.insert_annotations(image_id, src_w, src_h, records)
             written += 1
@@ -206,33 +215,47 @@ def process_video(
             if frame_num % 30 == 0 or frame_num == 1:
                 elapsed = time.time() - t_start
                 fps_proc = frame_num / elapsed if elapsed > 0 else 0.0
-                print(f"  frame {frame_num:>6}/{total}  dets={n:<3}  "
-                      f"processed_fps={fps_proc:.1f}")
+                print(f"  frame {frame_num:>6}/{total}  dets={n:<3}  processed_fps={fps_proc:.1f}")
     finally:
         store.commit()
         store.close()
         cap.release()
 
-    print(f"\nDone. {written} frames written to {db_path} "
-          f"in {time.time() - t_start:.1f}s")
+    print(f"\nDone. {written} frames written to {db_path} in {time.time() - t_start:.1f}s")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--video", required=True, help="Same recorded clip you ran generate_ground_truth.py on")
+    parser.add_argument(
+        "--video", required=True, help="Same recorded clip you ran generate_ground_truth.py on"
+    )
     parser.add_argument("--db", required=True, help="Output SQLite path")
-    parser.add_argument("--frame-h", type=int, default=None, help="Inference height (defaults to settings.FRAME_SHAPE[0])")
-    parser.add_argument("--frame-w", type=int, default=None, help="Inference width (defaults to settings.FRAME_SHAPE[1])")
+    parser.add_argument(
+        "--frame-h",
+        type=int,
+        default=None,
+        help="Inference height (defaults to settings.FRAME_SHAPE[0])",
+    )
+    parser.add_argument(
+        "--frame-w",
+        type=int,
+        default=None,
+        help="Inference width (defaults to settings.FRAME_SHAPE[1])",
+    )
     parser.add_argument("--frame-stride", type=int, default=1)
     parser.add_argument("--max-frames", type=int, default=None)
     parser.add_argument("--no-resume", action="store_true")
-    parser.add_argument("--with-tracker", action="store_true",
-                         help="Run ByteTrack too (off by default — GT is untracked, keep this apples-to-apples first)")
+    parser.add_argument(
+        "--with-tracker",
+        action="store_true",
+        help="Run ByteTrack too (off by default — GT is untracked, keep this apples-to-apples first)",
+    )
     parser.add_argument("--export-coco", default=None)
     args = parser.parse_args()
 
     if args.frame_h is None or args.frame_w is None:
         from src.core.config import settings
+
         dst_h, dst_w = settings.FRAME_SHAPE[0], settings.FRAME_SHAPE[1]
     else:
         dst_h, dst_w = args.frame_h, args.frame_w

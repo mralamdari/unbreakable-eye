@@ -11,9 +11,9 @@ Usage:
 """
 
 import platform
+import shutil
 import subprocess
 import sys
-import shutil
 
 
 def check_nvidia() -> bool:
@@ -23,7 +23,9 @@ def check_nvidia() -> bool:
     try:
         result = subprocess.run(
             ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=5
+            capture_output=True,
+            text=True,
+            timeout=5,
         )
         return result.returncode == 0 and bool(result.stdout.strip())
     except Exception:
@@ -32,18 +34,13 @@ def check_nvidia() -> bool:
 
 def check_apple_silicon() -> bool:
     """True if running on Apple Silicon (M1/M2/M3/M4)."""
-    return (
-        platform.system() == "Darwin" and
-        platform.machine() == "arm64"
-    )
+    return platform.system() == "Darwin" and platform.machine() == "arm64"
 
 
 def check_intel_igpu() -> bool:
     """True if an Intel iGPU/VPU is available (Linux only)."""
     try:
-        result = subprocess.run(
-            ["lspci"], capture_output=True, text=True, timeout=5
-        )
+        result = subprocess.run(["lspci"], capture_output=True, text=True, timeout=5)
         output = result.stdout.lower()
         return "intel" in output and ("vga" in output or "display" in output)
     except Exception:
@@ -51,17 +48,17 @@ def check_intel_igpu() -> bool:
 
 
 def detect() -> dict:
-    system   = platform.system()      # Darwin, Linux, Windows
-    machine  = platform.machine()     # x86_64, arm64, aarch64
-    nvidia   = check_nvidia()
+    system = platform.system()  # Darwin, Linux, Windows
+    machine = platform.machine()  # x86_64, arm64, aarch64
+    nvidia = check_nvidia()
     apple_si = check_apple_silicon()
     intel_gpu = check_intel_igpu() if system == "Linux" else False
 
     return {
-        "system":    system,
-        "machine":   machine,
-        "nvidia":    nvidia,
-        "apple_si":  apple_si,
+        "system": system,
+        "machine": machine,
+        "nvidia": nvidia,
+        "apple_si": apple_si,
         "intel_gpu": intel_gpu,
     }
 
@@ -75,7 +72,7 @@ def recommend(hw: dict) -> tuple[str, str, str]:
         return (
             "onnxruntime-gpu",
             "requirements-gpu.txt",
-            "NVIDIA GPU detected — using CUDA-accelerated ONNX Runtime"
+            "NVIDIA GPU detected — using CUDA-accelerated ONNX Runtime",
         )
 
     if hw["apple_si"]:
@@ -84,21 +81,17 @@ def recommend(hw: dict) -> tuple[str, str, str]:
         return (
             "onnxruntime",
             None,
-            "Apple Silicon detected — onnxruntime will use CoreML automatically"
+            "Apple Silicon detected — onnxruntime will use CoreML automatically",
         )
 
     if hw["intel_gpu"]:
         return (
             "onnxruntime",
             "requirements-optional.txt (openvino)",
-            "Intel GPU detected — consider installing openvino for acceleration"
+            "Intel GPU detected — consider installing openvino for acceleration",
         )
 
-    return (
-        "onnxruntime",
-        None,
-        "CPU-only system — using standard ONNX Runtime"
-    )
+    return ("onnxruntime", None, "CPU-only system — using standard ONNX Runtime")
 
 
 def main():
@@ -123,23 +116,16 @@ def main():
     if install:
         print("Installing...")
         subprocess.run(
-            [sys.executable, "-m", "pip", "install",
-             "-r", "requirements.txt"],
-            check=True
+            [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"], check=True
         )
         if extra_req and "requirements-" in extra_req:
             req_file = extra_req.split()[0]
-            subprocess.run(
-                [sys.executable, "-m", "pip", "install",
-                 "-r", req_file],
-                check=True
-            )
+            subprocess.run([sys.executable, "-m", "pip", "install", "-r", req_file], check=True)
         # Replace CPU onnxruntime with GPU version if needed
         if pkg != "onnxruntime":
             subprocess.run(
-                [sys.executable, "-m", "pip", "install",
-                 f"{pkg}==1.23.2", "--force-reinstall"],
-                check=True
+                [sys.executable, "-m", "pip", "install", f"{pkg}==1.23.2", "--force-reinstall"],
+                check=True,
             )
         print("Done.")
     else:
@@ -148,5 +134,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-

@@ -14,15 +14,15 @@ Reference: https://github.com/Megvii-BaseDetection/YOLOX
 """
 
 import os
+
 import cv2
 import numpy as np
 import supervision as sv
 from loguru import logger
-from typing import Optional, Tuple
 
+from src.core.exceptions import InferenceError, ModelLoadError, PostprocessError, PreprocessError
 from src.vision.base import BaseDetector
 from src.vision.utils import create_session, nms_numpy
-from src.core.exceptions import ModelLoadError, InferenceError, PreprocessError, PostprocessError
 
 
 def _multiclass_nms_class_agnostic(
@@ -30,7 +30,7 @@ def _multiclass_nms_class_agnostic(
     scores: np.ndarray,
     nms_thresh: float,
     score_thresh: float,
-) -> Optional[np.ndarray]:
+) -> np.ndarray | None:
     """
     Class-agnostic NMS matching YOLOX's official demo_utils.py behaviour.
 
@@ -43,26 +43,29 @@ def _multiclass_nms_class_agnostic(
     Returns:
         (K, 6) array [x1, y1, x2, y2, score, class_id], or None if no survivors.
     """
-    cls_inds   = scores.argmax(axis=1)
+    cls_inds = scores.argmax(axis=1)
     cls_scores = scores[np.arange(len(cls_inds)), cls_inds]
 
-    valid      = cls_scores > score_thresh
+    valid = cls_scores > score_thresh
     if not valid.any():
         return None
 
-    valid_boxes  = boxes[valid]
+    valid_boxes = boxes[valid]
     valid_scores = cls_scores[valid]
-    valid_cls    = cls_inds[valid]
+    valid_cls = cls_inds[valid]
 
     keep = nms_numpy(valid_boxes, valid_scores, nms_thresh)
     if len(keep) == 0:
         return None
 
-    return np.concatenate([
-        valid_boxes[keep],
-        valid_scores[keep, np.newaxis],
-        valid_cls[keep, np.newaxis],
-    ], axis=1)
+    return np.concatenate(
+        [
+            valid_boxes[keep],
+            valid_scores[keep, np.newaxis],
+            valid_cls[keep, np.newaxis],
+        ],
+        axis=1,
+    )
 
 
 class YOLOXDetector(BaseDetector):
@@ -72,7 +75,7 @@ class YOLOXDetector(BaseDetector):
         self,
         model_path: str,
         conf_thresh: float = 0.45,
-        nms_thresh:  float = 0.45,
+        nms_thresh: float = 0.45,
         class_agnostic: bool = True,
     ):
         """
@@ -85,17 +88,17 @@ class YOLOXDetector(BaseDetector):
         Raises:
             ModelLoadError: If the ONNX session cannot be created.
         """
-        self.conf_thresh    = conf_thresh
-        self.nms_thresh     = nms_thresh
+        self.conf_thresh = conf_thresh
+        self.nms_thresh = nms_thresh
         self.class_agnostic = class_agnostic
 
         try:
             num_threads = max(1, (os.cpu_count() or 4) // 2 - 1)
             logger.info(f"Loading YOLOX ONNX | path={model_path} | threads={num_threads}")
-            self.session    = create_session(model_path, num_threads=num_threads)
+            self.session = create_session(model_path, num_threads=num_threads)
             self.input_name = self.session.get_inputs()[0].name
 
-            shape        = self.session.get_inputs()[0].shape  # [1, 3, H, W]
+            shape = self.session.get_inputs()[0].shape  # [1, 3, H, W]
             self.input_h = int(shape[2]) if isinstance(shape[2], int) else 640
             self.input_w = int(shape[3]) if isinstance(shape[3], int) else 640
             self.input_size = (self.input_h, self.input_w)
@@ -116,7 +119,7 @@ class YOLOXDetector(BaseDetector):
 
     # ── Preprocessing ─────────────────────────────────────────────────────────
 
-    def preprocess(self, img: np.ndarray) -> Tuple[np.ndarray, float]:
+    def preprocess(self, img: np.ndarray) -> tuple[np.ndarray, float]:
         """
         Resize with aspect-ratio preservation + top-left padding.
 
@@ -134,9 +137,9 @@ class YOLOXDetector(BaseDetector):
         """
         try:
             ih, iw = img.shape[:2]
-            ratio   = min(self.input_h / ih, self.input_w / iw)
-            new_h   = int(ih * ratio)
-            new_w   = int(iw * ratio)
+            ratio = min(self.input_h / ih, self.input_w / iw)
+            new_h = int(ih * ratio)
+            new_w = int(iw * ratio)
 
             resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
 
@@ -174,11 +177,11 @@ class YOLOXDetector(BaseDetector):
         """
         if self._grid_cache is None:
             grids, strides_exp = [], []
-            for stride in ([8, 16, 32]):
+            for stride in [8, 16, 32]:
                 hs = self.input_h // stride
                 ws = self.input_w // stride
                 xv, yv = np.meshgrid(np.arange(ws), np.arange(hs))
-                grid   = np.stack((xv, yv), axis=2).reshape(1, -1, 2)
+                grid = np.stack((xv, yv), axis=2).reshape(1, -1, 2)
                 grids.append(grid)
                 strides_exp.append(np.full((*grid.shape[:2], 1), stride))
 
@@ -189,8 +192,8 @@ class YOLOXDetector(BaseDetector):
         grids, strides_exp = self._grid_cache
 
         out = outputs.copy()
-        out[..., :2] = (out[..., :2] + grids) * strides_exp   # cx, cy
-        out[..., 2:4] = np.exp(out[..., 2:4]) * strides_exp   # w, h
+        out[..., :2] = (out[..., :2] + grids) * strides_exp  # cx, cy
+        out[..., 2:4] = np.exp(out[..., 2:4]) * strides_exp  # w, h
         return out[0]  # remove batch dim → (N, 5+C)
 
     # ── Inference ─────────────────────────────────────────────────────────────
@@ -214,24 +217,28 @@ class YOLOXDetector(BaseDetector):
 
             predictions = self._decode_outputs(raw_outputs[0])  # (N, 5+C)
 
-            boxes      = predictions[:, :4]          # cx, cy, w, h (canvas pixels)
-            obj_conf   = predictions[:, 4:5]         # objectness
-            cls_scores = predictions[:, 5:]          # per-class probabilities
-            scores     = obj_conf * cls_scores       # combined score
+            boxes = predictions[:, :4]  # cx, cy, w, h (canvas pixels)
+            obj_conf = predictions[:, 4:5]  # objectness
+            cls_scores = predictions[:, 5:]  # per-class probabilities
+            scores = obj_conf * cls_scores  # combined score
 
             # Convert cxcywh → xyxy (still on letterbox canvas)
-            boxes_xyxy = np.stack([
-                boxes[:, 0] - boxes[:, 2] / 2,
-                boxes[:, 1] - boxes[:, 3] / 2,
-                boxes[:, 0] + boxes[:, 2] / 2,
-                boxes[:, 1] + boxes[:, 3] / 2,
-            ], axis=1)
+            boxes_xyxy = np.stack(
+                [
+                    boxes[:, 0] - boxes[:, 2] / 2,
+                    boxes[:, 1] - boxes[:, 3] / 2,
+                    boxes[:, 0] + boxes[:, 2] / 2,
+                    boxes[:, 1] + boxes[:, 3] / 2,
+                ],
+                axis=1,
+            )
 
             # Undo letterbox scaling → original image pixels
             boxes_xyxy /= ratio
 
             dets = _multiclass_nms_class_agnostic(
-                boxes_xyxy, scores,
+                boxes_xyxy,
+                scores,
                 nms_thresh=self.nms_thresh,
                 score_thresh=self.conf_thresh,
             )
@@ -272,24 +279,34 @@ class YOLOXDetector(BaseDetector):
                 predictions = self._decode_outputs(raw[i : i + 1])
                 boxes = predictions[:, :4]
                 scores = predictions[:, 4:5] * predictions[:, 5:]
-                boxes_xyxy = np.stack([
-                    boxes[:, 0] - boxes[:, 2] / 2,
-                    boxes[:, 1] - boxes[:, 3] / 2,
-                    boxes[:, 0] + boxes[:, 2] / 2,
-                    boxes[:, 1] + boxes[:, 3] / 2,
-                ], axis=1) / ratios[i]
+                boxes_xyxy = (
+                    np.stack(
+                        [
+                            boxes[:, 0] - boxes[:, 2] / 2,
+                            boxes[:, 1] - boxes[:, 3] / 2,
+                            boxes[:, 0] + boxes[:, 2] / 2,
+                            boxes[:, 1] + boxes[:, 3] / 2,
+                        ],
+                        axis=1,
+                    )
+                    / ratios[i]
+                )
                 dets = _multiclass_nms_class_agnostic(
-                    boxes_xyxy, scores,
-                    nms_thresh=self.nms_thresh, score_thresh=self.conf_thresh,
+                    boxes_xyxy,
+                    scores,
+                    nms_thresh=self.nms_thresh,
+                    score_thresh=self.conf_thresh,
                 )
                 if dets is None:
                     out.append(sv.Detections.empty())
                 else:
-                    out.append(sv.Detections(
-                        xyxy=dets[:, :4].astype(np.float32),
-                        confidence=dets[:, 4].astype(np.float32),
-                        class_id=dets[:, 5].astype(int),
-                    ))
+                    out.append(
+                        sv.Detections(
+                            xyxy=dets[:, :4].astype(np.float32),
+                            confidence=dets[:, 4].astype(np.float32),
+                            class_id=dets[:, 5].astype(int),
+                        )
+                    )
             return out
         except Exception:
             # Fall back to per-frame predict (preserves error semantics)

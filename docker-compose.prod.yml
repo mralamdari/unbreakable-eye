@@ -1,0 +1,25 @@
+services:
+  fastapi:
+    image: ${APP_IMAGE:-ghcr.io/mralamdari/unbreakable-eye}:${APP_TAG:-latest}
+    pull_policy: always
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  postgres:
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  nginx:
+    ports: !reset []
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

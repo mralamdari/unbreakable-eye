@@ -2,6 +2,7 @@
 
 import os
 from dataclasses import dataclass
+
 from dotenv import load_dotenv
 
 # Load .env file from project root
@@ -65,7 +66,9 @@ class TelegramConfig:
             alert_occupancy_limit=int(os.getenv("TELEGRAM_ALERT_OCCUPANCY_LIMIT", "50")),
             alert_loiter_seconds=int(os.getenv("TELEGRAM_ALERT_LOITER_SECONDS", "30")),
             alert_inactivity_minutes=int(os.getenv("TELEGRAM_ALERT_INACTIVITY_MINUTES", "30")),
-            alert_camera_offline_seconds=int(os.getenv("TELEGRAM_ALERT_CAMERA_OFFLINE_SECONDS", "30")),
+            alert_camera_offline_seconds=int(
+                os.getenv("TELEGRAM_ALERT_CAMERA_OFFLINE_SECONDS", "30")
+            ),
             heatmap_width=int(os.getenv("TELEGRAM_HEATMAP_WIDTH", "640")),
             heatmap_height=int(os.getenv("TELEGRAM_HEATMAP_HEIGHT", "480")),
             report_user_id=int(os.getenv("TELEGRAM_REPORT_USER_ID", "1")),

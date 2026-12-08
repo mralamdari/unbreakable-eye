@@ -11,43 +11,40 @@ Database backend: PostgreSQL via psycopg2.
 All blocking DB calls are offloaded via run_db() to avoid blocking the event loop.
 """
 
-import os
-import cv2
-import json
-import time
 import asyncio
-import uvicorn
-from typing import Any
-from loguru import logger
+import json
 import multiprocessing as mp
+import os
+import time
 from contextlib import asynccontextmanager
+from typing import Any
 
+import cv2
 import psycopg2
 import psycopg2.errors
-
-from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
-from passlib.context import CryptContext
-
-from fastapi import FastAPI, HTTPException, Request, Form, Response
+import uvicorn
+from fastapi import FastAPI, Form, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from loguru import logger
+from passlib.context import CryptContext
 
 from src.core.config import settings
-from src.core.logging import setup_logging
+from src.core.database import get_connection, init_db, load_cache, write_connection
 from src.core.db_writer import start_db_writer
-from src.core.database import init_db, load_cache, get_connection, write_connection
+from src.core.logging import setup_logging
 from src.engine.pipeline import VisionPipeline, batched_detector_worker, shared_embedder_worker
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Security
 # ─────────────────────────────────────────────────────────────────────────────
-pwd_ctx         = CryptContext(schemes=["bcrypt"], deprecated="auto")
-_signer         = URLSafeTimedSerializer(settings.SECRET_KEY)
-SESSION_COOKIE  = "session"
-SESSION_MAX_AGE = 60 * 60 * 8   # 8 hours
+pwd_ctx = CryptContext(schemes=["bcrypt"], deprecated="auto")
+_signer = URLSafeTimedSerializer(settings.SECRET_KEY)
+SESSION_COOKIE = "session"
+SESSION_MAX_AGE = 60 * 60 * 8  # 8 hours
 
 
 def _sign_session(user_id: int) -> str:
@@ -79,10 +76,13 @@ def require_login(request: Request) -> int:
 # ─────────────────────────────────────────────────────────────────────────────
 def flash_message(response: Response, message: str, category: str = "info"):
     import datetime
+
     expires = datetime.datetime.now() + datetime.timedelta(seconds=20)
     payload = json.dumps({"message": message, "category": category})
     response.set_cookie(
-        key="flash_msg", value=payload, max_age=10,
+        key="flash_msg",
+        value=payload,
+        max_age=10,
         expires=expires.strftime("%a, %d %b %Y %H:%M:%S GMT"),
         samesite="lax",
     )
@@ -115,29 +115,29 @@ async def run_db(fn, *args):
 # ─────────────────────────────────────────────────────────────────────────────
 # Global pipeline state
 # ─────────────────────────────────────────────────────────────────────────────
-processors:        dict[int, Any] = {}   # cam_id -> VisionPipeline (running pipelines only)
-batched_det_proc  = None
+processors: dict[int, Any] = {}  # cam_id -> VisionPipeline (running pipelines only)
+batched_det_proc = None
 shared_embedder_proc = None
 frame_ready_queue = None
-det_queues:        dict[int, Any] = {}
+det_queues: dict[int, Any] = {}
 free_slots_queues: dict[int, Any] = {}
-shm_names:         dict[int, str] = {}
-response_queues    = {}
-stop_events        = {}   # cam_id -> per-camera CTX.Event
-CTX: Any          = None
-db_queue          = None
-db_writer_proc    = None
+shm_names: dict[int, str] = {}
+response_queues = {}
+stop_events = {}  # cam_id -> per-camera CTX.Event
+CTX: Any = None
+db_queue = None
+db_writer_proc = None
 global_stop_event = None  # signals batched_detector + final app shutdown only
-cameras_dirty     = False  # True when DB camera list changed since last apply
+cameras_dirty = False  # True when DB camera list changed since last apply
 _pipelines_booted = False  # set True once apply_changes has run since process start
-analytics_queue       = None
+analytics_queue = None
 analytics_writer_proc = None
-alert_queue           = None
-telegram_proc         = None
+alert_queue = None
+telegram_proc = None
 
 # Shared embedding worker state
-embed_input_queue = None   # mp.Queue: all cameras send crops here
-embed_output_queues: dict = {}   # cam_id -> mp.Queue: results back to each embedder
+embed_input_queue = None  # mp.Queue: all cameras send crops here
+embed_output_queues: dict = {}  # cam_id -> mp.Queue: results back to each embedder
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -212,15 +212,15 @@ def _stop_shared_embedder():
 
 
 def create_pipeline(stream_url: str, cam_id: int) -> VisionPipeline:
-    free_slots     = CTX.Queue(maxsize=4)
-    det_queue      = CTX.Queue(maxsize=4)
+    free_slots = CTX.Queue(maxsize=4)
+    det_queue = CTX.Queue(maxsize=4)
     response_queue = CTX.Queue()
-    cam_stop_event = CTX.Event()   # per-camera — stopping one never affects others
+    cam_stop_event = CTX.Event()  # per-camera — stopping one never affects others
 
-    det_queues[cam_id]        = det_queue
+    det_queues[cam_id] = det_queue
     free_slots_queues[cam_id] = free_slots
-    response_queues[cam_id]   = response_queue
-    stop_events[cam_id]       = cam_stop_event
+    response_queues[cam_id] = response_queue
+    stop_events[cam_id] = cam_stop_event
 
     # Create output queue for this camera's embedding results
     if cam_id not in embed_output_queues:
@@ -279,6 +279,7 @@ def create_pipeline(stream_url: str, cam_id: int) -> VisionPipeline:
 #   Async orchestrator. Runs A on event loop, then B+C together in one thread.
 #   Called by: login POST (auto-start on login), /monitor (auto-restart when cameras_dirty).
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 async def _disconnect_streams() -> dict:
     """Phase A — instant, on the event loop. Clears processors{}."""
@@ -389,12 +390,12 @@ async def apply_changes(user_cameras: list) -> None:
 
     user_cameras: list of {id, stream_url} dicts fetched from DB by the caller.
     """
-    snapshot = await _disconnect_streams()        # Phase A — instant
+    snapshot = await _disconnect_streams()  # Phase A — instant
 
     # Give generate() loops one tick to observe the empty processors dict
     await asyncio.sleep(0.05)
 
-    def _teardown_then_startup():                 # Phases B+C — sequential, one thread
+    def _teardown_then_startup():  # Phases B+C — sequential, one thread
         _teardown_sync(snapshot)
         _startup_sync(user_cameras)
 
@@ -413,15 +414,39 @@ async def lifespan(app: FastAPI):
     # zone event was dropped silently (detection_events/zone_events = 0).
     global alert_queue, analytics_queue, telegram_proc
 
-    CTX               = mp.get_context("spawn")
+    CTX = mp.get_context("spawn")
     global_stop_event = CTX.Event()
-    db_queue          = CTX.Queue(maxsize=1024)
+    db_queue = CTX.Queue(maxsize=1024)
     frame_ready_queue = CTX.Queue(maxsize=64)
-    analytics_queue   = CTX.Queue(maxsize=2048)
-    alert_queue       = CTX.Queue(maxsize=256)
+    analytics_queue = CTX.Queue(maxsize=2048)
+    alert_queue = CTX.Queue(maxsize=256)
 
     init_db()
 
+    # Fail fast on a misconfigured profile — a GPU client running the CPU
+    # path silently is the worst outcome: it works, just badly.
+    if settings.DEVICE == Device.CUDA:
+        try:
+            import onnxruntime as ort
+            if "CUDAExecutionProvider" not in ort.get_available_providers():
+                logger.error(
+                    "DEVICE=cuda but CUDAExecutionProvider unavailable — "
+                    "falling back to CPU. Check nvidia-container-toolkit."
+                )
+        except Exception as e:
+            logger.warning(f"Could not verify CUDA provider: {e}")
+
+    if settings.REID_ENABLED and not Path(settings.FEATURE_EXTRACTOR_MODEL).exists():
+        raise ModelConfigError(
+            f"REID_ENABLED=true but model missing: {settings.FEATURE_EXTRACTOR_MODEL}"
+        )
+
+    logger.info(
+        f"Profile active | device={settings.DEVICE} arch={settings.MODEL_ARCH} "
+        f"reid={settings.REID_ENABLED}"
+    )
+
+    
     with get_connection() as conn:
         load_cache(conn)
 
@@ -430,10 +455,11 @@ async def lifespan(app: FastAPI):
     # NOTE: get_connection() returns the pooled conn when its with-block
     # ends, so the backfill opens its own block — never reuse `conn` after.
     from src.core.database import seed_entrance_line
+
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT id FROM cameras")
-            cam_ids = [r['id'] for r in cur.fetchall()]
+            cam_ids = [r["id"] for r in cur.fetchall()]
         seeded = 0
         for cid in cam_ids:
             if seed_entrance_line(conn, cid) is not None:
@@ -448,10 +474,12 @@ async def lifespan(app: FastAPI):
 
     # Analytics writer — batches detection events, runs retention cleanup
     from src.core.analytics_writer import start_analytics_writer
+
     analytics_writer_proc = start_analytics_writer(CTX, analytics_queue)
 
     # Telegram bot — sends alerts and reports
     from src.telegram.bot import start_telegram_bot
+
     telegram_proc = start_telegram_bot(CTX, alert_queue)
 
     logger.info("App ready — pipelines will start automatically on login")
@@ -465,26 +493,26 @@ async def lifespan(app: FastAPI):
     snapshot = dict(processors)
     processors.clear()
 
-    _stop_batched_detector()                          # 1. detector first
-    _stop_shared_embedder()                           # 2. shared embedder
-    for cam_id, proc in snapshot.items():             # 3. per-camera workers
+    _stop_batched_detector()  # 1. detector first
+    _stop_shared_embedder()  # 2. shared embedder
+    for cam_id, proc in snapshot.items():  # 3. per-camera workers
         try:
             proc.stop()
         except Exception as e:
             logger.error(f"Shutdown error cam {cam_id}: {e}")
-    if db_writer_proc is not None:                    # 3. db_writer last
+    if db_writer_proc is not None:  # 3. db_writer last
         try:
             db_queue.put(None, timeout=2)
             db_writer_proc.join(timeout=5)
         except Exception:
             pass
-    if analytics_writer_proc is not None:             # 4. analytics writer
+    if analytics_writer_proc is not None:  # 4. analytics writer
         try:
             analytics_queue.put("SHUTDOWN", timeout=2)
             analytics_writer_proc.join(timeout=5)
         except Exception:
             pass
-    if telegram_proc is not None:                     # 5. telegram bot
+    if telegram_proc is not None:  # 5. telegram bot
         try:
             telegram_proc.terminate()
             telegram_proc.join(timeout=5)
@@ -498,8 +526,8 @@ async def lifespan(app: FastAPI):
 # App setup
 # ─────────────────────────────────────────────────────────────────────────────
 setup_logging()
-BASE_DIR  = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-app       = FastAPI(lifespan=lifespan, title="ShopVision API", version="2.0.0")
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+app = FastAPI(lifespan=lifespan, title="ShopVision API", version="2.0.0")
 templates = Jinja2Templates(directory=os.path.join(BASE_DIR, "web", "templates"))
 app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "web", "static")), name="static")
 
@@ -519,57 +547,68 @@ if _cors_origins:
 async def require_camera_owner(cam_id: int, uid: int) -> None:
     """Raise 404 unless this camera belongs to this user.
     404 rather than 403, so people can't probe which camera IDs exist."""
+
     def _check():
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id FROM cameras WHERE id = %s AND user_id = %s",
-                    (cam_id, uid),
-                )
-                return cur.fetchone() is not None
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM cameras WHERE id = %s AND user_id = %s",
+                (cam_id, uid),
+            )
+            return cur.fetchone() is not None
 
     if not await run_db(_check):
         raise HTTPException(status_code=404, detail="Camera not found")
-    
+
+
 async def require_zone_owner(zone_id: int, uid: int) -> None:
     """404 unless this zone belongs to one of the user's cameras."""
+
     def _check():
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT 1 FROM zones z "
-                    "JOIN cameras cam ON cam.id = z.camera_id "
-                    "WHERE z.id = %s AND cam.user_id = %s",
-                    (zone_id, uid),
-                )
-                return cur.fetchone() is not None
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT 1 FROM zones z "
+                "JOIN cameras cam ON cam.id = z.camera_id "
+                "WHERE z.id = %s AND cam.user_id = %s",
+                (zone_id, uid),
+            )
+            return cur.fetchone() is not None
+
     if not await run_db(_check):
         raise HTTPException(status_code=404, detail="Zone not found")
 
-async def require_first_camera(uid: int ) -> int:
+
+async def require_first_camera(uid: int) -> int:
     """Return the user's first camera id, or 404 if they have none.
     Since In, `SELECT id FROM cameras ... LIMIT 1` the 'no camera' case
     stops silently returning empty data."""
+
     def _first():
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id FROM cameras WHERE user_id = %s ORDER BY id LIMIT 1",
-                    (uid, ),
-                )
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM cameras WHERE user_id = %s ORDER BY id LIMIT 1",
+                (uid,),
+            )
         row = cur.fetchone()
         return row["id"] if row else None
+
     cam_id = await run_db(_first)
     if cam_id is None:
-        raise HTTPException(status_code=404, detail="No camera configured")    
+        raise HTTPException(status_code=404, detail="No camera configured")
     return cam_id
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Health check + Prometheus metrics
 # ─────────────────────────────────────────────────────────────────────────────
 @app.get("/health")
 async def health():
-    return {"status": "ok", "cameras": len(processors)}
+    return {
+        "status": "ok",
+        "cameras": len(processors),
+        "device": settings.DEVICE.value,
+        "model_arch": settings.MODEL_ARCH.value,
+        "reid_enabled": settings.REID_ENABLED,
+    }
 
 
 @app.get("/metrics")
@@ -579,13 +618,12 @@ async def metrics():
 
     def _db_counts():
         try:
-            with get_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT COUNT(*) AS c FROM customers")
-                    customers = cur.fetchone()["c"]
-                    cur.execute("SELECT COUNT(*) AS c FROM embeddings")
-                    embeddings = cur.fetchone()["c"]
-                    return customers, embeddings
+            with get_connection() as conn, conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS c FROM customers")
+                customers = cur.fetchone()["c"]
+                cur.execute("SELECT COUNT(*) AS c FROM embeddings")
+                embeddings = cur.fetchone()["c"]
+                return customers, embeddings
         except Exception:
             return -1, -1
 
@@ -609,6 +647,7 @@ async def metrics():
         f"unbreakable_process_cpu_percent {proc.cpu_percent(interval=None)}",
     ]
     return Response(content="\n".join(lines) + "\n", media_type="text/plain")
+
 
 # Load offline image once — served by generate() until has_frame.value is set.
 _offline_path = os.path.join(BASE_DIR, "web", "static", "camera_offline.jpg")
@@ -640,15 +679,17 @@ async def auto_resume_on_restart(request: Request, call_next):
 
             async def _background_resume(user_id: int):
                 try:
+
                     def _fetch_cams():
-                        with get_connection() as conn:
-                            with conn.cursor() as cur:
-                                cur.execute(
-                                    "SELECT id, stream_url FROM cameras WHERE user_id = %s",
-                                    (user_id,),
-                                )
-                                return [{"id": r["id"], "stream_url": r["stream_url"]}
-                                        for r in cur.fetchall()]
+                        with get_connection() as conn, conn.cursor() as cur:
+                            cur.execute(
+                                "SELECT id, stream_url FROM cameras WHERE user_id = %s",
+                                (user_id,),
+                            )
+                            return [
+                                {"id": r["id"], "stream_url": r["stream_url"]}
+                                for r in cur.fetchall()
+                            ]
 
                     user_cameras = await run_db(_fetch_cams)
                     await apply_changes(user_cameras)
@@ -668,36 +709,45 @@ async def auto_resume_on_restart(request: Request, call_next):
 # ─────────────────────────────────────────────────────────────────────────────
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request):
-    flash    = get_flash_message(request)
-    response = templates.TemplateResponse("home.html", {
-        "request": request,
-        "logged_in": get_current_user(request) is not None,
-        "flash_message": flash,
-    })
+    flash = get_flash_message(request)
+    response = templates.TemplateResponse(
+        "home.html",
+        {
+            "request": request,
+            "logged_in": get_current_user(request) is not None,
+            "flash_message": flash,
+        },
+    )
     clear_flash_message(response)
     return response
 
 
 @app.get("/about", response_class=HTMLResponse)
 async def about(request: Request):
-    flash    = get_flash_message(request)
-    response = templates.TemplateResponse("about.html", {
-        "request": request,
-        "logged_in": get_current_user(request) is not None,
-        "flash_message": flash,
-    })
+    flash = get_flash_message(request)
+    response = templates.TemplateResponse(
+        "about.html",
+        {
+            "request": request,
+            "logged_in": get_current_user(request) is not None,
+            "flash_message": flash,
+        },
+    )
     clear_flash_message(response)
     return response
 
 
 @app.get("/register_user", response_class=HTMLResponse)
 async def register_page(request: Request):
-    flash    = get_flash_message(request)
-    response = templates.TemplateResponse("register_user.html", {
-        "request": request,
-        "logged_in": get_current_user(request) is not None,
-        "flash_message": flash,
-    })
+    flash = get_flash_message(request)
+    response = templates.TemplateResponse(
+        "register_user.html",
+        {
+            "request": request,
+            "logged_in": get_current_user(request) is not None,
+            "flash_message": flash,
+        },
+    )
     clear_flash_message(response)
     return response
 
@@ -732,12 +782,15 @@ async def register_user(
 
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request):
-    flash    = get_flash_message(request)
-    response = templates.TemplateResponse("login.html", {
-        "request": request,
-        "logged_in": get_current_user(request) is not None,
-        "flash_message": flash,
-    })
+    flash = get_flash_message(request)
+    response = templates.TemplateResponse(
+        "login.html",
+        {
+            "request": request,
+            "logged_in": get_current_user(request) is not None,
+            "flash_message": flash,
+        },
+    )
     clear_flash_message(response)
     return response
 
@@ -748,45 +801,42 @@ async def do_login(
     password: str = Form(...),
 ):
     def _fetch():
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, password_hash FROM users WHERE username = %s",
-                    (username,),
-                )
-                return cur.fetchone()
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, password_hash FROM users WHERE username = %s",
+                (username,),
+            )
+            return cur.fetchone()
 
-    row   = await run_db(_fetch)
+    row = await run_db(_fetch)
     valid = await run_db(lambda: row is not None and pwd_ctx.verify(password, row["password_hash"]))
 
     if valid:
         global _pipelines_booted
-        uid   = row["id"]
+        uid = row["id"]
         token = _sign_session(uid)
 
         # Fetch this user's cameras then fire apply_changes as a background
         # task so monitoring starts immediately without blocking the response.
         def _fetch_cams():
-            with get_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT id, stream_url FROM cameras WHERE user_id = %s",
-                        (uid,),
-                    )
-                    return [{"id": r["id"], "stream_url": r["stream_url"]}
-                            for r in cur.fetchall()]
+            with get_connection() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id, stream_url FROM cameras WHERE user_id = %s",
+                    (uid,),
+                )
+                return [{"id": r["id"], "stream_url": r["stream_url"]} for r in cur.fetchall()]
 
         user_cameras = await run_db(_fetch_cams)
         _pipelines_booted = True  # prevent the auto-resume middleware from re-triggering
         asyncio.create_task(apply_changes(user_cameras))
         logger.info(
-            f"Login: {username} — pipeline startup triggered "
-            f"for {len(user_cameras)} camera(s)"
+            f"Login: {username} — pipeline startup triggered for {len(user_cameras)} camera(s)"
         )
 
         resp = RedirectResponse(url="/", status_code=302)
         resp.set_cookie(
-            SESSION_COOKIE, token,
+            SESSION_COOKIE,
+            token,
             max_age=SESSION_MAX_AGE,
             httponly=True,
             samesite="lax",
@@ -799,9 +849,10 @@ async def do_login(
     flash_message(resp, "Invalid credentials", "danger")
     return resp
 
+
 @app.post("/logout")
 async def logout(request: Request):
-    uid = require_login(request)   # 401 if the session is missing or forged
+    uid = require_login(request)  # 401 if the session is missing or forged
 
     global _pipelines_booted
     _pipelines_booted = False
@@ -812,6 +863,7 @@ async def logout(request: Request):
     resp.delete_cookie(SESSION_COOKIE)
     flash_message(resp, "Logged out", "success")
     return resp
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Camera management
@@ -825,23 +877,25 @@ async def camera_page(request: Request):
         return redirect
 
     def _fetch():
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, name, stream_url FROM cameras WHERE user_id = %s",
-                    (uid,),
-                )
-                return cur.fetchall()
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, name, stream_url FROM cameras WHERE user_id = %s",
+                (uid,),
+            )
+            return cur.fetchall()
 
-    rows    = await run_db(_fetch)
+    rows = await run_db(_fetch)
     cameras = [{"id": r["id"], "name": r["name"], "url": r["stream_url"]} for r in rows]
-    flash   = get_flash_message(request)
-    resp    = templates.TemplateResponse("register.html", {
-        "request": request,
-        "logged_in": True,
-        "cameras": cameras,
-        "flash_message": flash,
-    })
+    flash = get_flash_message(request)
+    resp = templates.TemplateResponse(
+        "register.html",
+        {
+            "request": request,
+            "logged_in": True,
+            "cameras": cameras,
+            "flash_message": flash,
+        },
+    )
     clear_flash_message(resp)
     return resp
 
@@ -850,7 +904,7 @@ async def camera_page(request: Request):
 async def register_camera(
     request: Request,
     name: str = Form(...),
-    url:  str = Form(...),
+    url: str = Form(...),
 ):
     uid = get_current_user(request)
     if uid is None:
@@ -885,6 +939,7 @@ async def register_camera(
                 )
                 cam_id = cur.fetchone()["id"]
                 from src.core.database import seed_entrance_line
+
                 seed_entrance_line(conn, cam_id)
 
             conn.commit()
@@ -893,19 +948,21 @@ async def register_camera(
     result = await run_db(_insert)
     if result == "name":
         resp = RedirectResponse(url="/register", status_code=302)
-        flash_message(resp, f"A camera named '{name.strip()}' already exists. Pick another name.", "danger")
+        flash_message(
+            resp, f"A camera named '{name.strip()}' already exists. Pick another name.", "danger"
+        )
         return resp
     if result == "url":
         resp = RedirectResponse(url="/register", status_code=302)
         flash_message(resp, "You already added this camera.", "danger")
         return resp
-    
+
     cam_id = result
     if cam_id is None:
         resp = RedirectResponse(url="/register", status_code=302)
         flash_message(resp, "You already added this camera.", "danger")
         return resp
-    
+
     global cameras_dirty
     cameras_dirty = True
     logger.info(f"Camera {cam_id} '{name.strip()}' added — changes staged")
@@ -924,28 +981,30 @@ async def delete_camera(cam_id: int, request: Request):
         return resp
 
     def _delete():
-        with write_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id FROM cameras WHERE id = %s AND user_id = %s",
-                    (cam_id, uid),
-                )
-                if not cur.fetchone():
-                    return False
-                # Clean all related data before deleting the camera
-                cur.execute("DELETE FROM detection_events WHERE camera_id = %s", (cam_id,))
-                cur.execute("DELETE FROM analytics_hourly WHERE camera_id = %s", (cam_id,))
-                cur.execute("DELETE FROM zone_events WHERE camera_id = %s", (cam_id,))
-                cur.execute("DELETE FROM zones WHERE camera_id = %s", (cam_id,))
-                # embeddings + detections are removed by ON DELETE CASCADE on cameras.
-                # v2 NOTE: this destroys gallery rows captured on this camera, which
-                # degrades Re-ID for the *remaining* cameras. Preserving identity across
-                # camera deletion needs camera_id nullable (or a separate
-                # identity↔camera link table) so gallery rows survive. Tracked as v2 work.
-                
-                # cur.execute("DELETE FROM embeddings WHERE camera_id = %s", (cam_id,))
-                cur.execute("DELETE FROM detections WHERE camera_id = %s", (cam_id,))
-                cur.execute("DELETE FROM cameras WHERE id = %s AND user_id = %s", (cam_id, uid),)
+        with write_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM cameras WHERE id = %s AND user_id = %s",
+                (cam_id, uid),
+            )
+            if not cur.fetchone():
+                return False
+            # Clean all related data before deleting the camera
+            cur.execute("DELETE FROM detection_events WHERE camera_id = %s", (cam_id,))
+            cur.execute("DELETE FROM analytics_hourly WHERE camera_id = %s", (cam_id,))
+            cur.execute("DELETE FROM zone_events WHERE camera_id = %s", (cam_id,))
+            cur.execute("DELETE FROM zones WHERE camera_id = %s", (cam_id,))
+            # embeddings + detections are removed by ON DELETE CASCADE on cameras.
+            # v2 NOTE: this destroys gallery rows captured on this camera, which
+            # degrades Re-ID for the *remaining* cameras. Preserving identity across
+            # camera deletion needs camera_id nullable (or a separate
+            # identity↔camera link table) so gallery rows survive. Tracked as v2 work.
+
+            # cur.execute("DELETE FROM embeddings WHERE camera_id = %s", (cam_id,))
+            cur.execute("DELETE FROM detections WHERE camera_id = %s", (cam_id,))
+            cur.execute(
+                "DELETE FROM cameras WHERE id = %s AND user_id = %s",
+                (cam_id, uid),
+            )
         return True
 
     try:
@@ -998,11 +1057,11 @@ async def video_feed(cam_id: int, request: Request):
     uid = get_current_user(request)
     if uid is None:
         return RedirectResponse(url="/", status_code=302)
-    
+
     await require_camera_owner(cam_id, uid)
-    
+
     async def generate():
-        last_buf:     bytes | None = None
+        last_buf: bytes | None = None
         interval = 1.0 / 30
         processor = None
         try:
@@ -1015,13 +1074,8 @@ async def video_feed(cam_id: int, request: Request):
                     # Pipeline not started or still waiting for first frame —
                     # serve offline image so the <img> tag gets a valid
                     # MJPEG frame instead of a 404 or a black tile.
-                    yield (
-                        b"--frame\r\n"
-                        b"Content-Type: image/jpeg\r\n\r\n"
-                        + _OFFLINE_JPEG
-                        + b"\r\n"
-                    )
-                    await asyncio.sleep(1.0)   # poll once per second while offline
+                    yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + _OFFLINE_JPEG + b"\r\n")
+                    await asyncio.sleep(1.0)  # poll once per second while offline
                     continue
 
                 frame = processor.get_latest_frame()
@@ -1031,10 +1085,7 @@ async def video_feed(cam_id: int, request: Request):
                     if frame_bytes != last_buf:
                         last_buf = frame_bytes
                         yield (
-                            b"--frame\r\n"
-                            b"Content-Type: image/jpeg\r\n\r\n"
-                            + frame_bytes
-                            + b"\r\n"
+                            b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
                         )
 
                 await asyncio.sleep(interval)
@@ -1061,13 +1112,12 @@ async def monitor(request: Request):
     global cameras_dirty
 
     def _fetch():
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, name, stream_url FROM cameras WHERE user_id = %s",
-                    (uid,),
-                )
-                return cur.fetchall()
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, name, stream_url FROM cameras WHERE user_id = %s",
+                (uid,),
+            )
+            return cur.fetchall()
 
     rows = await run_db(_fetch)
 
@@ -1075,23 +1125,28 @@ async def monitor(request: Request):
         # Camera list changed since last apply — restart pipelines automatically.
         # Fire as background task so the page renders immediately with the
         # spinner; pipelines come up while the user is already looking at monitor.
-        cameras_dirty    = False   # clear before the task starts — not after
-        user_cameras     = [{"id": r["id"], "stream_url": r["stream_url"]} for r in rows]
+        cameras_dirty = False  # clear before the task starts — not after
+        user_cameras = [{"id": r["id"], "stream_url": r["stream_url"]} for r in rows]
         asyncio.create_task(apply_changes(user_cameras))
-        logger.info(f"Monitor: cameras_dirty — auto-restart triggered "
-                    f"for {len(user_cameras)} camera(s)")
-        pipelines_running = False   # show spinner while they boot
+        logger.info(
+            f"Monitor: cameras_dirty — auto-restart triggered for {len(user_cameras)} camera(s)"
+        )
+        pipelines_running = False  # show spinner while they boot
     else:
         pipelines_running = len(processors) > 0
 
     cam_list = [{"id": r["id"], "name": r["name"], "path": r["stream_url"]} for r in rows]
 
-    return templates.TemplateResponse("monitor.html", {
-        "request": request,
-        "cameras": cam_list,
-        "logged_in": True,
-        "pipelines_running": pipelines_running,
-    }, headers={"Cache-Control": "no-store"})
+    return templates.TemplateResponse(
+        "monitor.html",
+        {
+            "request": request,
+            "cameras": cam_list,
+            "logged_in": True,
+            "pipelines_running": pipelines_running,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/camera/{cam_id}", response_class=HTMLResponse)
@@ -1103,13 +1158,12 @@ async def camera_detail(cam_id: int, request: Request):
         return resp
 
     def _fetch():
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id, name FROM cameras WHERE id = %s AND user_id = %s",
-                    (cam_id, uid),
-                )
-                return cur.fetchone()
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, name FROM cameras WHERE id = %s AND user_id = %s",
+                (cam_id, uid),
+            )
+            return cur.fetchone()
 
     cam = await run_db(_fetch)
     if cam is None:
@@ -1119,27 +1173,35 @@ async def camera_detail(cam_id: int, request: Request):
 
     def _zones():
         from src.core.database import get_zones_for_camera
+
         with get_connection() as conn:
             return get_zones_for_camera(conn, cam_id)
 
     zones = await run_db(_zones)
 
-    return templates.TemplateResponse("camera.html", {
-        "request": request,
-        "camera": {"id": cam["id"], "name": cam["name"]},
-        "zones": zones,
-        "logged_in": True,
-    }, headers={"Cache-Control": "no-store"})
+    return templates.TemplateResponse(
+        "camera.html",
+        {
+            "request": request,
+            "camera": {"id": cam["id"], "name": cam["name"]},
+            "zones": zones,
+            "logged_in": True,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/analysis", response_class=HTMLResponse)
 async def analysis(request: Request):
     flash = get_flash_message(request)
-    resp  = templates.TemplateResponse("analysis.html", {
-        "request": request,
-        "logged_in": get_current_user(request) is not None,
-        "flash_message": flash,
-    })
+    resp = templates.TemplateResponse(
+        "analysis.html",
+        {
+            "request": request,
+            "logged_in": get_current_user(request) is not None,
+            "flash_message": flash,
+        },
+    )
     clear_flash_message(resp)
     return resp
 
@@ -1151,12 +1213,15 @@ async def customer_detail(request: Request, customer_id: int):
     if uid is None:
         return RedirectResponse(url="/login", status_code=302)
     flash = get_flash_message(request)
-    resp  = templates.TemplateResponse("customer.html", {
-        "request": request,
-        "logged_in": True,
-        "customer_id": customer_id,
-        "flash_message": flash,
-    })
+    resp = templates.TemplateResponse(
+        "customer.html",
+        {
+            "request": request,
+            "logged_in": True,
+            "customer_id": customer_id,
+            "flash_message": flash,
+        },
+    )
     clear_flash_message(resp)
     return resp
 
@@ -1179,7 +1244,8 @@ async def api_state(request: Request):
                 )
                 cameras = cur.fetchall()
 
-                cur.execute("""
+                cur.execute(
+                    """
                     SELECT c.id, c.first_seen, c.last_seen
                     FROM customers c
                     WHERE EXISTS (
@@ -1189,10 +1255,13 @@ async def api_state(request: Request):
                     )
                     ORDER BY c.last_seen DESC
                     LIMIT 50
-                """, (uid,))
-                
+                """,
+                    (uid,),
+                )
+
                 customers = cur.fetchall()
-                cur.execute("""
+                cur.execute(
+                    """
                     SELECT d.id, d.camera_id, d.timestamp, d.bbox,
                            e.customer_id
                     FROM detections d
@@ -1202,7 +1271,9 @@ async def api_state(request: Request):
                     )
                     ORDER BY d.timestamp DESC
                     LIMIT 100
-                """, (uid,))
+                """,
+                    (uid,),
+                )
                 detections = cur.fetchall()
 
             return cameras, customers, detections
@@ -1211,22 +1282,37 @@ async def api_state(request: Request):
 
     cam_list = []
     for r in cameras_rows:
-        proc   = processors.get(r["id"])
-        alive = proc is not None and getattr(getattr(proc, "p_reader", None), "is_alive", lambda: False)()
+        proc = processors.get(r["id"])
+        alive = (
+            proc is not None
+            and getattr(getattr(proc, "p_reader", None), "is_alive", lambda: False)()
+        )
         status = "online" if alive else "offline"
-        cam_list.append({
-            "id": r["id"], "name": r["name"], "streamUrl": r["stream_url"], "status": status,
-        })
+        cam_list.append(
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "streamUrl": r["stream_url"],
+                "status": status,
+            }
+        )
 
     return {
         "cameras": cam_list,
-        "customers": [{"id": r["id"], "firstSeen": r["first_seen"], "lastSeen": r["last_seen"]}
-                      for r in customer_rows],
-        "detections": [{
-            "id": r["id"], "cameraId": r["camera_id"], "timestamp": r["timestamp"],
-            "bbox": json.loads(r["bbox"]) if r["bbox"] else None,
-            "customerId": r["customer_id"],
-        } for r in detection_rows],
+        "customers": [
+            {"id": r["id"], "firstSeen": r["first_seen"], "lastSeen": r["last_seen"]}
+            for r in customer_rows
+        ],
+        "detections": [
+            {
+                "id": r["id"],
+                "cameraId": r["camera_id"],
+                "timestamp": r["timestamp"],
+                "bbox": json.loads(r["bbox"]) if r["bbox"] else None,
+                "customerId": r["customer_id"],
+            }
+            for r in detection_rows
+        ],
         "alerts": [],
     }
 
@@ -1239,11 +1325,13 @@ async def camera_status(cam_id: int, request: Request):
 
     await require_camera_owner(cam_id, uid)
     proc = processors.get(cam_id)
-    alive = proc is not None and getattr(getattr(proc, "p_reader", None), "is_alive", lambda: False)()
+    alive = (
+        proc is not None and getattr(getattr(proc, "p_reader", None), "is_alive", lambda: False)()
+    )
     return {
-        "cam_id":  cam_id,
+        "cam_id": cam_id,
         "running": alive,
-        "pid":     proc.p_reader.pid if proc and hasattr(proc, "p_reader") else None,
+        "pid": proc.p_reader.pid if proc and hasattr(proc, "p_reader") else None,
     }
 
 
@@ -1259,31 +1347,41 @@ async def analysis_overview(request: Request):
     def _fetch():
         with get_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("""
+                cur.execute(
+                    """
                     SELECT COUNT(DISTINCT e.customer_id) AS cnt
                     FROM embeddings e
                     JOIN cameras cam ON cam.id = e.camera_id
                     WHERE cam.user_id = %s
-                """, (uid,))
+                """,
+                    (uid,),
+                )
                 total_customers = cur.fetchone()["cnt"]
 
-                cur.execute("""
+                cur.execute(
+                    """
                     SELECT COUNT(*) AS cnt
                     FROM detections d
                     JOIN cameras cam ON cam.id = d.camera_id
                     WHERE cam.user_id = %s
-                """, (uid,))
+                """,
+                    (uid,),
+                )
                 total_detections = cur.fetchone()["cnt"]
-                
+
                 # Active now = distinct tracker_ids seen in last 5 minutes
                 import time
+
                 cutoff = time.time() - 300
-                cur.execute("""
+                cur.execute(
+                    """
                     SELECT COUNT(DISTINCT de.tracker_id) AS cnt
                     FROM detection_events de
                     JOIN cameras cam ON cam.id = de.camera_id
                     WHERE de.timestamp > %s AND cam.user_id = %s
-                """, (cutoff, uid))
+                """,
+                    (cutoff, uid),
+                )
                 active_now = cur.fetchone()["cnt"]
 
             return {
@@ -1315,11 +1413,16 @@ async def analysis_footfall(request: Request, interval: str = "hour", days: int 
                 cam_id = row["id"]
 
             from src.core.database import get_footfall
+
             return get_footfall(conn, cam_id, interval, days)
 
     data = await run_db(_fetch)
     return [
-        {"bucket": r["hour_bucket"], "visitors": r["unique_visitors"], "detections": r["total_detections"]}
+        {
+            "bucket": r["hour_bucket"],
+            "visitors": r["unique_visitors"],
+            "detections": r["total_detections"],
+        }
         for r in data
     ]
 
@@ -1332,26 +1435,26 @@ async def analysis_occupancy(request: Request, hours: int = 24):
 
     def _fetch():
         import time
-        cutoff = time.time() - hours * 3600
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id FROM cameras WHERE user_id = %s ORDER BY id LIMIT 1",
-                    (uid,),
-                )
-                row = cur.fetchone()
-                if not row:
-                    return []
-                cam_id = row["id"]
 
-                cur.execute(
-                    """SELECT hour_bucket, peak_occupancy
+        cutoff = time.time() - hours * 3600
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM cameras WHERE user_id = %s ORDER BY id LIMIT 1",
+                (uid,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return []
+            cam_id = row["id"]
+
+            cur.execute(
+                """SELECT hour_bucket, peak_occupancy
                        FROM analytics_hourly
                        WHERE camera_id = %s AND hour_bucket > %s
                        ORDER BY hour_bucket""",
-                    (cam_id, cutoff),
-                )
-                return [dict(r) for r in cur.fetchall()]
+                (cam_id, cutoff),
+            )
+            return [dict(r) for r in cur.fetchall()]
 
     data = await run_db(_fetch)
     return [{"time": r["hour_bucket"], "occupancy": r["peak_occupancy"]} for r in data]
@@ -1443,6 +1546,7 @@ async def analysis_peak_hours(request: Request):
                 cam_id = row["id"]
 
             from src.core.database import get_peak_hours
+
             return get_peak_hours(conn, cam_id)
 
     data = await run_db(_fetch)
@@ -1468,6 +1572,7 @@ async def analysis_repeat_visitors(request: Request, days: int = 30):
                 cam_id = row["id"]
 
             from src.core.database import get_repeat_visitors
+
             return get_repeat_visitors(conn, cam_id, days)
 
     return await run_db(_fetch)
@@ -1495,6 +1600,7 @@ async def analysis_zone_stats(request: Request, cam_id: int | None = None):
                 target_cam = cam_id
 
             from src.core.database import get_zone_stats
+
             return get_zone_stats(conn, target_cam)
 
     return await run_db(_fetch)
@@ -1507,6 +1613,7 @@ async def analysis_zone_stats(request: Request, cam_id: int | None = None):
 # SQL — multi-tenant safe by construction.
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 @app.get("/api/analysis/live-state")
 async def analysis_live_state(request: Request):
     """What's happening in the shop right now (last 2 minutes)."""
@@ -1516,6 +1623,7 @@ async def analysis_live_state(request: Request):
 
     def _fetch():
         from src.core.database import get_live_state
+
         with get_connection() as conn:
             return get_live_state(conn, uid)
 
@@ -1532,6 +1640,7 @@ async def analysis_vip_customers(request: Request, limit: int = 10, days: int = 
 
     def _fetch():
         from src.core.database import get_vip_customers
+
         with get_connection() as conn:
             return get_vip_customers(conn, uid, limit=limit, days=days)
 
@@ -1548,6 +1657,7 @@ async def analysis_loyalty(request: Request, days: int = 30):
 
     def _fetch():
         from src.core.database import get_loyalty_metrics
+
         with get_connection() as conn:
             return get_loyalty_metrics(conn, uid, days=days)
 
@@ -1563,6 +1673,7 @@ async def analysis_customer_detail(request: Request, customer_id: int):
 
     def _fetch():
         from src.core.database import get_customer_detail
+
         with get_connection() as conn:
             return get_customer_detail(conn, uid, customer_id)
 
@@ -1576,10 +1687,13 @@ async def analysis_customer_detail(request: Request, customer_id: int):
 # Phase 2 — Entry/Exit + Conversion
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 @app.get("/api/analysis/entry-exit")
 async def analysis_entry_exit(
-    request: Request, days: int = 7,
-    cam_id: int | None = None, zone_id: int | None = None,
+    request: Request,
+    days: int = 7,
+    cam_id: int | None = None,
+    zone_id: int | None = None,
     today: bool = False,
 ):
     """Door line-crossing counts: entries, exits, net occupancy flow."""
@@ -1590,10 +1704,11 @@ async def analysis_entry_exit(
 
     def _fetch():
         from src.core.database import get_entry_exit_counts
+
         with get_connection() as conn:
-            return get_entry_exit_counts(conn, uid, days=days,
-                                         cam_id=cam_id, zone_id=zone_id,
-                                         today=today)
+            return get_entry_exit_counts(
+                conn, uid, days=days, cam_id=cam_id, zone_id=zone_id, today=today
+            )
 
     return await run_db(_fetch)
 
@@ -1608,6 +1723,7 @@ async def analysis_conversion(request: Request, days: int = 7):
 
     def _fetch():
         from src.core.database import get_conversion_funnel
+
         with get_connection() as conn:
             return get_conversion_funnel(conn, uid, days=days)
 
@@ -1617,6 +1733,7 @@ async def analysis_conversion(request: Request, days: int = 7):
 # ─────────────────────────────────────────────────────────────────────────────
 # Phase 3 — Visits
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 @app.get("/api/analysis/visits")
 async def analysis_visit_stats(request: Request, days: int = 30):
@@ -1628,6 +1745,7 @@ async def analysis_visit_stats(request: Request, days: int = 30):
 
     def _fetch():
         from src.core.database import get_visit_stats
+
         with get_connection() as conn:
             return get_visit_stats(conn, uid, days=days)
 
@@ -1644,6 +1762,7 @@ async def analysis_customer_visits(request: Request, customer_id: int, limit: in
 
     def _fetch():
         from src.core.database import get_visit_timeline
+
         with get_connection() as conn:
             return get_visit_timeline(conn, uid, customer_id, limit=limit)
 
@@ -1652,8 +1771,10 @@ async def analysis_customer_visits(request: Request, customer_id: int, limit: in
         # Distinguish "customer exists, no visits" from "not your customer"
         def _check():
             from src.core.database import get_customer_detail
+
             with get_connection() as conn:
                 return get_customer_detail(conn, uid, customer_id) is not None
+
         if not await run_db(_check):
             raise HTTPException(status_code=404, detail="Customer not found for this account")
     return {"customer_id": customer_id, "visits": visits}
@@ -1663,6 +1784,7 @@ async def analysis_customer_visits(request: Request, customer_id: int, limit: in
 # Chatbot API (Phase 5)
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 @app.get("/chat", response_class=HTMLResponse)
 async def chat_page(request: Request):
     """Chat UI — natural-language analytics for the shopkeeper."""
@@ -1670,11 +1792,14 @@ async def chat_page(request: Request):
     if uid is None:
         return RedirectResponse(url="/login", status_code=302)
     flash = get_flash_message(request)
-    resp = templates.TemplateResponse("chat.html", {
-        "request": request,
-        "logged_in": True,
-        "flash_message": flash,
-    })
+    resp = templates.TemplateResponse(
+        "chat.html",
+        {
+            "request": request,
+            "logged_in": True,
+            "flash_message": flash,
+        },
+    )
     clear_flash_message(resp)
     return resp
 
@@ -1700,6 +1825,7 @@ async def chat_endpoint(request: Request):
         history = []
 
     from src.chatbot.engine import ask
+
     result = ask(uid, question, history=history)
     return result
 
@@ -1712,10 +1838,11 @@ async def chat_status(request: Request):
         raise HTTPException(status_code=401, detail="Not authenticated")
     from src.chatbot import llm_client
     from src.core.config import settings
+
     return {
-        "enabled":  settings.CHATBOT_ENABLED,
+        "enabled": settings.CHATBOT_ENABLED,
         "provider": settings.CHATBOT_PROVIDER,
-        "model":    settings.CHATBOT_MODEL,
+        "model": settings.CHATBOT_MODEL,
         "configured": llm_client.is_configured(),
         "daily_limit": settings.CHATBOT_DAILY_LIMIT,
     }
@@ -1731,8 +1858,10 @@ async def list_zones(cam_id: int, request: Request):
         raise HTTPException(status_code=401, detail="Not authenticated")
 
     await require_camera_owner(cam_id, uid)
+
     def _fetch():
         from src.core.database import get_zones_for_camera
+
         with get_connection() as conn:
             return get_zones_for_camera(conn, cam_id)
 
@@ -1757,22 +1886,21 @@ async def create_zone_endpoint(cam_id: int, request: Request):
     # Line zones need exactly 2 points; area zones need >= 3
     if zone_type == "line":
         if not polygon or len(polygon) < 2:
-            raise HTTPException(status_code=400,
-                                detail="Line zone needs at least 2 points")
+            raise HTTPException(status_code=400, detail="Line zone needs at least 2 points")
     elif not polygon or len(polygon) < 3:
-        raise HTTPException(status_code=400,
-                            detail="Polygon must have at least 3 points")
+        raise HTTPException(status_code=400, detail="Polygon must have at least 3 points")
 
     allowed_kinds = {"entry", "checkout", "queue", "browse", "general"}
     if zone_kind not in allowed_kinds:
-        raise HTTPException(status_code=400,
-                            detail=f"zone_kind must be one of {sorted(allowed_kinds)}")
+        raise HTTPException(
+            status_code=400, detail=f"zone_kind must be one of {sorted(allowed_kinds)}"
+        )
 
     def _insert():
         from src.core.database import create_zone
+
         with write_connection() as conn:
-            return create_zone(conn, cam_id, name, polygon, zone_type, color,
-                               zone_kind=zone_kind)
+            return create_zone(conn, cam_id, name, polygon, zone_type, color, zone_kind=zone_kind)
 
     zone_id = await run_db(_insert)
     return {"id": zone_id, "name": name, "zone_type": zone_type, "zone_kind": zone_kind}
@@ -1783,11 +1911,12 @@ async def delete_zone_endpoint(zone_id: int, request: Request):
     uid = get_current_user(request)
     if uid is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    
+
     await require_zone_owner(zone_id, uid)
 
     def _delete():
         from src.core.database import delete_zone
+
         with write_connection() as conn:
             return delete_zone(conn, zone_id)
 
@@ -1832,8 +1961,9 @@ async def test_alert(request: Request):
         results["queue"] = f"error: {e}"
 
     # 2. Send directly via HTTP (fallback if bot worker isn't running)
-    from src.telegram.bot import send_to_telegram, _is_valid_telegram_url
+    from src.telegram.bot import _is_valid_telegram_url, send_to_telegram
     from src.telegram.config import telegram_config
+
     text = "⚠️ *WARNING*\n\nTEST ALERT: This is a test loitering alert from Unbreakable Eye"
     buttons = []
     if _is_valid_telegram_url(telegram_config.camera_url):
@@ -1887,6 +2017,6 @@ if __name__ == "__main__":
         "main:app",
         host="0.0.0.0",
         port=8000,
-        workers=1,      # MUST be 1 — multiprocessing state is not fork-safe
-        reload=False,   # MUST be False — reloader kills child processes
+        workers=1,  # MUST be 1 — multiprocessing state is not fork-safe
+        reload=False,  # MUST be False — reloader kills child processes
     )

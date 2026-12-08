@@ -34,7 +34,6 @@ from src.chatbot.tools import TOOL_REGISTRY, TOOL_SCHEMAS
 from src.core.config import settings
 from src.core.database import get_connection
 
-
 MAX_TOOL_TURNS = 4  # one tool call usually; 4 covers chain-of-thought style "ask + summarise"
 
 # ── Rate limiter (in-memory, per-day) ─────────────────────────────────────
@@ -103,9 +102,19 @@ def _audit(
                          (user_id, turn_id, role, content, tool_name, tool_args,
                           sql_text, result_rows, latency_ms, error, created_at)
                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                    (user_id, turn_id, role, content, tool_name,
-                     json.dumps(tool_args) if tool_args is not None else None,
-                     sql_text, result_rows, latency_ms, error, time.time()),
+                    (
+                        user_id,
+                        turn_id,
+                        role,
+                        content,
+                        tool_name,
+                        json.dumps(tool_args) if tool_args is not None else None,
+                        sql_text,
+                        result_rows,
+                        latency_ms,
+                        error,
+                        time.time(),
+                    ),
                 )
             conn.commit()
     except Exception as e:  # audit must never crash the bot
@@ -114,11 +123,11 @@ def _audit(
 
 # ── Tool dispatch ────────────────────────────────────────────────────────
 
+
 def _run_get_metric(user_id: int, args: dict) -> dict:
     metric = args.get("metric", "")
     if metric not in TOOL_REGISTRY:
-        return {"error": f"unknown metric: {metric!r}",
-                "available": list(TOOL_REGISTRY.keys())}
+        return {"error": f"unknown metric: {metric!r}", "available": list(TOOL_REGISTRY.keys())}
     try:
         return TOOL_REGISTRY[metric](user_id, args)
     except Exception as e:
@@ -142,15 +151,21 @@ def _run_query_analytics(user_id: int, args: dict) -> dict:
 
     started = time.time()
     try:
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(sql, params)
-                rows = cur.fetchall()
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
     except Exception as e:
         logger.warning(f"chatbot SQL failed: {e}\n  sql={sql}\n  params={params}")
         # Stash the failing SQL on the audit log via an out-of-band call
-        _audit(user_id, "n/a", "tool", tool_name="query_analytics",
-               tool_args=intent, sql_text=sql, error=str(e))
+        _audit(
+            user_id,
+            "n/a",
+            "tool",
+            tool_name="query_analytics",
+            tool_args=intent,
+            sql_text=sql,
+            error=str(e),
+        )
         return {"error": f"query execution failed: {e}"}
 
     elapsed_ms = int((time.time() - started) * 1000)
@@ -164,8 +179,16 @@ def _run_query_analytics(user_id: int, args: dict) -> dict:
         for k, v in list(r.items()):
             if isinstance(v, float):
                 r[k] = round(v, 2)
-    _audit(user_id, "n/a", "tool", tool_name="query_analytics",
-           tool_args=intent, sql_text=sql, result_rows=len(rows), latency_ms=elapsed_ms)
+    _audit(
+        user_id,
+        "n/a",
+        "tool",
+        tool_name="query_analytics",
+        tool_args=intent,
+        sql_text=sql,
+        result_rows=len(rows),
+        latency_ms=elapsed_ms,
+    )
     return {
         "row_count": len(rows),
         "truncated": truncated,
@@ -185,6 +208,7 @@ def _dispatch_tool(user_id: int, tool_call: dict) -> dict:
 
 # ── Public entry point ───────────────────────────────────────────────────
 
+
 def ask(user_id: int, question: str, *, history: list[dict] | None = None) -> dict:
     """
     Handle one user turn. Returns:
@@ -202,17 +226,20 @@ def ask(user_id: int, question: str, *, history: list[dict] | None = None) -> di
                 "free API key (Google AI Studio, OpenRouter, or Groq are all "
                 "free). The key is encrypted and never shared."
             ),
-            "tool_log": [], "turn_id": str(uuid.uuid4()),
-            "usage": {"today": _usage.get((user_id, date.today().isoformat()), 0),
-                      "limit": settings.CHATBOT_DAILY_LIMIT},
+            "tool_log": [],
+            "turn_id": str(uuid.uuid4()),
+            "usage": {
+                "today": _usage.get((user_id, date.today().isoformat()), 0),
+                "limit": settings.CHATBOT_DAILY_LIMIT,
+            },
         }
 
     if not _check_rate_limit(user_id):
         return {
             "answer": f"You've hit your daily limit of {settings.CHATBOT_DAILY_LIMIT} questions. Try again tomorrow.",
-            "tool_log": [], "turn_id": str(uuid.uuid4()),
-            "usage": {"today": settings.CHATBOT_DAILY_LIMIT,
-                      "limit": settings.CHATBOT_DAILY_LIMIT},
+            "tool_log": [],
+            "turn_id": str(uuid.uuid4()),
+            "usage": {"today": settings.CHATBOT_DAILY_LIMIT, "limit": settings.CHATBOT_DAILY_LIMIT},
         }
 
     _ensure_audit_table()
@@ -243,22 +270,30 @@ def ask(user_id: int, question: str, *, history: list[dict] | None = None) -> di
             answer = response.text.strip() or "(no answer)"
             _audit(user_id, turn_id, "assistant", content=answer)
             return {
-                "answer": answer, "tool_log": tool_log, "turn_id": turn_id,
-                "usage": {"today": _usage[(user_id, date.today().isoformat())],
-                          "limit": settings.CHATBOT_DAILY_LIMIT},
+                "answer": answer,
+                "tool_log": tool_log,
+                "turn_id": turn_id,
+                "usage": {
+                    "today": _usage[(user_id, date.today().isoformat())],
+                    "limit": settings.CHATBOT_DAILY_LIMIT,
+                },
             }
 
         # Execute each tool call, then append tool results and loop.
-        messages.append({
-            "role": "assistant",
-            "content": response.text or "",
-            "tool_calls": [
-                {"id": tc["id"], "type": "function",
-                 "function": {"name": tc["name"],
-                              "arguments": json.dumps(tc["args"])}}
-                for tc in response.tool_calls
-            ],
-        })
+        messages.append(
+            {
+                "role": "assistant",
+                "content": response.text or "",
+                "tool_calls": [
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {"name": tc["name"], "arguments": json.dumps(tc["args"])},
+                    }
+                    for tc in response.tool_calls
+                ],
+            }
+        )
 
         for tc in response.tool_calls:
             name = tc["name"]
@@ -266,17 +301,23 @@ def ask(user_id: int, question: str, *, history: list[dict] | None = None) -> di
             tool_log.append(name)
             logger.debug(f"chatbot tool call: {name}({args})")
             result = _dispatch_tool(user_id, tc)
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc["id"],
-                "content": json.dumps(result, default=str)[:8000],  # cap
-            })
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": json.dumps(result, default=str)[:8000],  # cap
+                }
+            )
 
     # Ran out of tool turns or hit an unrecoverable LLM error
     fallback = last_error or "I couldn't get an answer. Please try rephrasing."
     _audit(user_id, turn_id, "assistant", content=fallback, error=last_error)
     return {
-        "answer": fallback, "tool_log": tool_log, "turn_id": turn_id,
-        "usage": {"today": _usage[(user_id, date.today().isoformat())],
-                  "limit": settings.CHATBOT_DAILY_LIMIT},
+        "answer": fallback,
+        "tool_log": tool_log,
+        "turn_id": turn_id,
+        "usage": {
+            "today": _usage[(user_id, date.today().isoformat())],
+            "limit": settings.CHATBOT_DAILY_LIMIT,
+        },
     }

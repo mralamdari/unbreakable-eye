@@ -1,23 +1,31 @@
-import argparse
 import cv2
 import numpy as np
 import supervision as sv
 
 # PERSON_CLASS_ID = 1   # RFDetr - openvino
-PERSON_CLASS_ID = 0   # Others
+PERSON_CLASS_ID = 0  # Others
+
 
 def build_annotators(line_thickness: int):
-    palette = sv.ColorPalette.from_hex([
-        "#2EC4B6", "#5C6BC0", "#FF7F66", "#66BB6A",
-        "#AB47BC", "#26C6DA", "#EC7063", "#42A5F5",
-    ])
-    return dict(
-        box=sv.BoxAnnotator(
+    palette = sv.ColorPalette.from_hex(
+        [
+            "#2EC4B6",
+            "#5C6BC0",
+            "#FF7F66",
+            "#66BB6A",
+            "#AB47BC",
+            "#26C6DA",
+            "#EC7063",
+            "#42A5F5",
+        ]
+    )
+    return {
+        "box": sv.BoxAnnotator(
             color=palette,
             color_lookup=sv.ColorLookup.TRACK,
             thickness=line_thickness,
         ),
-        label=sv.LabelAnnotator(
+        "label": sv.LabelAnnotator(
             color=palette,
             color_lookup=sv.ColorLookup.TRACK,
             text_color=sv.Color.BLACK,
@@ -25,13 +33,13 @@ def build_annotators(line_thickness: int):
             text_thickness=1,
             text_padding=4,
         ),
-        trace=sv.TraceAnnotator(
+        "trace": sv.TraceAnnotator(
             color=palette,
             color_lookup=sv.ColorLookup.TRACK,
             trace_length=40,
             thickness=max(1, line_thickness - 1),
         ),
-    )
+    }
 
 
 def build_label(tracker_id, confidence, class_id, dwell_seconds: float) -> str:
@@ -70,13 +78,13 @@ def draw_stats_panel(frame: np.ndarray, stats: dict) -> np.ndarray:
         f"Conf  avg:  {stats['conf_avg']:.2f}",
     ]
 
-    font       = cv2.FONT_HERSHEY_SIMPLEX
-    fscale     = 0.5
-    fthick     = 1
-    pad        = 8
-    line_h     = 20
-    panel_w    = 340
-    panel_h    = pad * 2 + line_h * len(lines)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    fscale = 0.5
+    fthick = 1
+    pad = 8
+    line_h = 20
+    panel_w = 340
+    panel_h = pad * 2 + line_h * len(lines)
 
     # Dark semi-transparent background
     overlay = frame.copy()
@@ -204,27 +212,26 @@ def draw_stats_panel(frame: np.ndarray, stats: dict) -> np.ndarray:
 #     writer.release()
 #     print(f"\nDone. {frame_num} frames written to {output_path}")
 
-import time
 import threading
-import cv2
-import supervision as sv
+import time
 from collections import deque
 
 # Thread-safe frame buffer — generator reads from here
-_frame_buffer: deque = deque(maxlen=2)   # maxlen=2: always keep only the latest frame
+_frame_buffer: deque = deque(maxlen=2)  # maxlen=2: always keep only the latest frame
 _stream_active = threading.Event()
 
-def run(model, rtsp_url: str, output_path: str, duration_seconds: int = 60*4):
-    tracker    = sv.ByteTrack(lost_track_buffer=90)
-    fps_mon    = sv.FPSMonitor()
+
+def run(model, rtsp_url: str, output_path: str, duration_seconds: int = 60 * 4):
+    tracker = sv.ByteTrack(lost_track_buffer=90)
+    fps_mon = sv.FPSMonitor()
     annotators = build_annotators(line_thickness=2)
 
     cap = cv2.VideoCapture(rtsp_url)
     if not cap.isOpened():
         raise ConnectionError(f"Cannot open stream: {rtsp_url}")
 
-    src_w   = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    src_h   = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     src_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
 
     line_thickness = max(2, round(src_h * 0.003))
@@ -241,7 +248,7 @@ def run(model, rtsp_url: str, output_path: str, duration_seconds: int = 60*4):
         raise RuntimeError(f"Cannot create output video at: {output_path}")
 
     dwell_start: dict[int, float] = {}
-    unique_ids:  set[int]         = set()
+    unique_ids: set[int] = set()
     frame_num = 0
 
     deadline = time.time() + duration_seconds
@@ -263,7 +270,7 @@ def run(model, rtsp_url: str, output_path: str, duration_seconds: int = 60*4):
             fps_mon.tick()
 
             # ── 1. Detect ────────────────────────────────────────────────
-            raw_dets  = model.predict(frame)
+            raw_dets = model.predict(frame)
             raw_count = len(raw_dets)
 
             # ── 2. Filter to persons ─────────────────────────────────────
@@ -279,7 +286,7 @@ def run(model, rtsp_url: str, output_path: str, duration_seconds: int = 60*4):
 
             # ── 4. Dwell + unique ID bookkeeping ─────────────────────────
             active_ids = set()
-            for tid in (tracked.tracker_id if len(tracked.tracker_id) > 0 else []):
+            for tid in tracked.tracker_id if len(tracked.tracker_id) > 0 else []:
                 if tid is None:
                     continue
                 tid = int(tid)
@@ -306,21 +313,21 @@ def run(model, rtsp_url: str, output_path: str, duration_seconds: int = 60*4):
 
             # ── 7. Stats panel ────────────────────────────────────────────
             confs = list(tracked.confidence) if tracked.confidence is not None else []
-            stats = dict(
-                frame_num   = frame_num,
-                fps         = fps_mon.fps,
-                raw_dets    = raw_count,
-                person_dets = person_count,
-                tracks      = len(tracked),
-                unique_ids  = len(unique_ids),
-                conf_min    = min(confs) if confs else 0.0,
-                conf_max    = max(confs) if confs else 0.0,
-                conf_avg    = sum(confs) / len(confs) if confs else 0.0,
-            )
+            stats = {
+                "frame_num": frame_num,
+                "fps": fps_mon.fps,
+                "raw_dets": raw_count,
+                "person_dets": person_count,
+                "tracks": len(tracked),
+                "unique_ids": len(unique_ids),
+                "conf_min": min(confs) if confs else 0.0,
+                "conf_max": max(confs) if confs else 0.0,
+                "conf_avg": sum(confs) / len(confs) if confs else 0.0,
+            }
             annotated = draw_stats_panel(annotated, stats)
 
             # ── 8. Save frame to disk + push to stream buffer ─────────────
-            writer.write(annotated)   # ← saves to output_path every frame
+            writer.write(annotated)  # ← saves to output_path every frame
 
             ok, buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 80])
             if ok:
@@ -337,9 +344,10 @@ def run(model, rtsp_url: str, output_path: str, duration_seconds: int = 60*4):
 
     finally:
         cap.release()
-        writer.release()   # ← flushes and closes the file
+        writer.release()  # ← flushes and closes the file
         _stream_active.clear()
         print(f"\nDone. {frame_num} frames written to {output_path}")
+
 
 def generate():
     """
@@ -355,57 +363,25 @@ def generate():
     """
     while _stream_active.is_set() or _frame_buffer:
         if _frame_buffer:
-            frame_bytes = _frame_buffer[-1]   # always grab the newest
-            yield (
-                b"--frame\r\n"
-                b"Content-Type: image/jpeg\r\n\r\n"
-                + frame_bytes
-                + b"\r\n"
-            )
-        time.sleep(0.033)   # ~30 fps ceiling to the browser
+            frame_bytes = _frame_buffer[-1]  # always grab the newest
+            yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n")
+        time.sleep(0.033)  # ~30 fps ceiling to the browser
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-from loguru import logger
-from src.core.config import settings, ModelType
+from src.core.config import settings
 from src.vision.detectors.yolox import YOLOXDetector
 from src.vision.model_resolver import resolve_model_path
-from src.vision.detectors.hf import HFTransformerDetector
-from src.vision.detectors.openvino import OpenVinoDetector
-from src.vision.detectors.ultralytics_yolo import UltralyticsDetector
-from src.vision.detectors.ultralytics_yolo_onnx import UltralyticsONNXDetector
-import time
 
 arch = settings.MODEL_ARCH
 conf = settings.CONF_THRESHOLD
-device = settings.DEVICE.value # Get the string value from Enum
+device = settings.DEVICE.value  # Get the string value from Enum
 iou_thres = settings.IOU_THRES
 nms_thres = settings.NMS_THRESHOLD
 t0 = time.time()
 model_local_path = resolve_model_path()
 t1 = time.time()
-print(f"1: Model Path Accuaired in : {t1- t0:.4f} Seconds, {model_local_path}")
-model = YOLOXDetector(model_path=model_local_path,
-                      conf_thresh=conf,
-                      nms_thresh=nms_thres)
+print(f"1: Model Path Accuaired in : {t1 - t0:.4f} Seconds, {model_local_path}")
+model = YOLOXDetector(model_path=model_local_path, conf_thresh=conf, nms_thresh=nms_thres)
 # model = HFTransformerDetector(
 #     model_path=model_local_path,
 #     conf_thresh=conf,
@@ -415,30 +391,26 @@ model = YOLOXDetector(model_path=model_local_path,
 #     )
 
 # model =  OpenVinoDetector(
-#         model_path=model_local_path, 
-#         conf_thresh=conf, 
+#         model_path=model_local_path,
+#         conf_thresh=conf,
 #         device=device.upper()
 #     )
 # model =  UltralyticsDetector(
-#         model_path=model_local_path, 
-#         conf_thresh=conf, 
+#         model_path=model_local_path,
+#         conf_thresh=conf,
 #         device=device
 #     )
 # model = UltralyticsONNXDetector(
-#         model_path=model_local_path, 
+#         model_path=model_local_path,
 #         conf_thresh=conf,
-#         iou_thres=iou_thres, 
+#         iou_thres=iou_thres,
 #         device=device
 #     )
 
 # run(model, 'data/cr.mp4', 'data/annotated_videos/openvino_STREAM.mp4')
-run(model, 'rtsp://localhost:8554/live.stream', 'data/annotated_videos/yolox_m_STREAM.mp4', 60)
+run(model, "rtsp://localhost:8554/live.stream", "data/annotated_videos/yolox_m_STREAM.mp4", 60)
 
 
-
-        
-        
-        
 # # 1. You already have this:
 # python scripts/generate_ground_truth.py --video data/cr.mp4 --db data/annotated_videos/gt.sqlite --export-coco data/MY_ground_truth.json
 
@@ -446,10 +418,4 @@ run(model, 'rtsp://localhost:8554/live.stream', 'data/annotated_videos/yolox_m_S
 # python scripts/generate_predictions.py --video data/cr.mp4 --db pred.sqlite --export-coco data/MY_predictions.json
 
 # # 3. Diff them:
-# python scripts/compare_gt_predictions.py --gt data/MY_ground_truth.json --pred data/MY_predictions.json --out-mismatches data/MY_mismatches.jsonl        
-        
-        
-        
-        
-        
-        
+# python scripts/compare_gt_predictions.py --gt data/MY_ground_truth.json --pred data/MY_predictions.json --out-mismatches data/MY_mismatches.jsonl

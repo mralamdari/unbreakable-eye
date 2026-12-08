@@ -5,8 +5,9 @@ Detects loitering, camera offline, and other events, then emits alerts
 to the alert_queue for the Telegram bot to consume.
 """
 
-import time
 import queue
+import time
+
 from loguru import logger
 
 
@@ -51,17 +52,21 @@ def _emit(alert_queue, alert_type, severity, message, cam_id, extra=None):
         logger.warning(f"Alert queue full — dropping {alert_type} alert")
 
 
-def emit_loitering_alert(alert_queue, cam_id, tracker_id, customer_id,
-                         duration_seconds, limiter):
+def emit_loitering_alert(alert_queue, cam_id, tracker_id, customer_id, duration_seconds, limiter):
     """Emit loitering alert if rate limit allows (per-tracker key)."""
     if not limiter.should_alert("loitering", cam_id, tracker_id):
         return
 
-    msg = (f"Person loitering for {duration_seconds:.0f}s in CAM {cam_id}"
-           f" (tracker #{tracker_id})")
+    msg = f"Person loitering for {duration_seconds:.0f}s in CAM {cam_id} (tracker #{tracker_id})"
     logger.info(f"Emitting loitering alert: {msg}")
-    _emit(alert_queue, "loitering", "WARNING", msg, cam_id,
-          {"tracker_id": tracker_id, "customer_id": customer_id})
+    _emit(
+        alert_queue,
+        "loitering",
+        "WARNING",
+        msg,
+        cam_id,
+        {"tracker_id": tracker_id, "customer_id": customer_id},
+    )
 
 
 def emit_camera_offline_alert(alert_queue, cam_id, offline_seconds, limiter):
@@ -81,8 +86,14 @@ def emit_zone_entry_alert(alert_queue, cam_id, zone_name, customer_id, limiter):
 
     msg = f"Person entered zone '{zone_name}' on CAM {cam_id}"
     logger.info(f"Emitting zone entry alert: {msg}")
-    _emit(alert_queue, "zone_entry", "INFO", msg, cam_id,
-          {"zone_name": zone_name, "customer_id": customer_id})
+    _emit(
+        alert_queue,
+        "zone_entry",
+        "INFO",
+        msg,
+        cam_id,
+        {"zone_name": zone_name, "customer_id": customer_id},
+    )
 
 
 def emit_zone_exit_alert(alert_queue, cam_id, zone_name, dwell_seconds, customer_id, limiter):
@@ -90,11 +101,21 @@ def emit_zone_exit_alert(alert_queue, cam_id, zone_name, dwell_seconds, customer
     if not limiter.should_alert("zone_exit", cam_id):
         return
 
-    dwell_str = f"{int(dwell_seconds // 60)}m {int(dwell_seconds % 60)}s" if dwell_seconds > 60 else f"{dwell_seconds:.0f}s"
+    dwell_str = (
+        f"{int(dwell_seconds // 60)}m {int(dwell_seconds % 60)}s"
+        if dwell_seconds > 60
+        else f"{dwell_seconds:.0f}s"
+    )
     msg = f"Person left zone '{zone_name}' on CAM {cam_id} (dwell: {dwell_str})"
     logger.info(f"Emitting zone exit alert: {msg}")
-    _emit(alert_queue, "zone_exit", "INFO", msg, cam_id,
-          {"zone_name": zone_name, "dwell_seconds": dwell_seconds, "customer_id": customer_id})
+    _emit(
+        alert_queue,
+        "zone_exit",
+        "INFO",
+        msg,
+        cam_id,
+        {"zone_name": zone_name, "dwell_seconds": dwell_seconds, "customer_id": customer_id},
+    )
 
 
 def emit_occupancy_alert(alert_queue, cam_id, current_count, limit, limiter):
@@ -104,8 +125,14 @@ def emit_occupancy_alert(alert_queue, cam_id, current_count, limit, limiter):
 
     msg = f"CAM {cam_id}: {current_count} people in store (limit: {limit})"
     logger.info(f"Emitting occupancy alert: {msg}")
-    _emit(alert_queue, "occupancy", "WARNING", msg, cam_id,
-          {"current_count": current_count, "limit": limit})
+    _emit(
+        alert_queue,
+        "occupancy",
+        "WARNING",
+        msg,
+        cam_id,
+        {"current_count": current_count, "limit": limit},
+    )
 
 
 def emit_inactivity_alert(alert_queue, cam_id, inactive_minutes, limiter):
@@ -115,13 +142,13 @@ def emit_inactivity_alert(alert_queue, cam_id, inactive_minutes, limiter):
 
     msg = f"CAM {cam_id}: No activity for {inactive_minutes} minutes"
     logger.info(f"Emitting inactivity alert: {msg}")
-    _emit(alert_queue, "inactivity", "WARNING", msg, cam_id,
-          {"inactive_minutes": inactive_minutes})
+    _emit(alert_queue, "inactivity", "WARNING", msg, cam_id, {"inactive_minutes": inactive_minutes})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Phase 4 — Queue detection
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 class QueueDetector:
     """
@@ -134,8 +161,9 @@ class QueueDetector:
     Stateless helper — instantiate one per (camera, zone) in embedder_worker.
     """
 
-    def __init__(self, threshold: int = 3, sustained_sec: float = 60.0,
-                 cooldown_sec: float = 600.0):
+    def __init__(
+        self, threshold: int = 3, sustained_sec: float = 60.0, cooldown_sec: float = 600.0
+    ):
         self.threshold = threshold
         self.sustained_sec = sustained_sec
         self.cooldown_sec = cooldown_sec
@@ -150,8 +178,10 @@ class QueueDetector:
         if people_in_zone >= self.threshold:
             if self._above_since is None:
                 self._above_since = now
-            elif (now - self._above_since >= self.sustained_sec
-                  and now - self._last_alert >= self.cooldown_sec):
+            elif (
+                now - self._above_since >= self.sustained_sec
+                and now - self._last_alert >= self.cooldown_sec
+            ):
                 self._last_alert = now
                 return True
         else:
@@ -159,15 +189,21 @@ class QueueDetector:
         return False
 
 
-def emit_queue_alert(alert_queue, cam_id, zone_name, people_count,
-                     sustained_sec, limiter):
+def emit_queue_alert(alert_queue, cam_id, zone_name, people_count, sustained_sec, limiter):
     """Emit queue alert when a queue persists in a zone."""
     if not limiter.should_alert("queue", cam_id):
         return
 
-    msg = (f"CAM {cam_id}: queue detected in '{zone_name}' — "
-           f"{people_count} people waiting for {sustained_sec:.0f}s+")
+    msg = (
+        f"CAM {cam_id}: queue detected in '{zone_name}' — "
+        f"{people_count} people waiting for {sustained_sec:.0f}s+"
+    )
     logger.info(f"Emitting queue alert: {msg}")
-    _emit(alert_queue, "queue", "WARNING", msg, cam_id,
-          {"zone_name": zone_name, "people_count": people_count,
-           "sustained_seconds": sustained_sec})
+    _emit(
+        alert_queue,
+        "queue",
+        "WARNING",
+        msg,
+        cam_id,
+        {"zone_name": zone_name, "people_count": people_count, "sustained_seconds": sustained_sec},
+    )

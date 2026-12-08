@@ -1,11 +1,13 @@
+from multiprocessing import shared_memory
+
 import cv2
 import numpy as np
-from multiprocessing import shared_memory
 
 
 def frame_view(shm: shared_memory.SharedMemory, frame_shape, frame_bytes: int, idx: int):
     offset = idx * frame_bytes
     return np.ndarray(frame_shape, dtype=np.uint8, buffer=shm.buf, offset=offset)
+
 
 def _letterbox_transform(src_h, src_w, dst_h, dst_w):
     """
@@ -35,7 +37,8 @@ def _write_frame_to_slot_letterboxed(shm, idx, frame, frame_shape, frame_bytes, 
     resized = cv2.resize(frame, (new_w, new_h), interpolation=interp)
 
     dst.fill(0)  # black bars, written straight into the shm slot
-    dst[pad_y:pad_y + new_h, pad_x:pad_x + new_w] = resized
+    dst[pad_y : pad_y + new_h, pad_x : pad_x + new_w] = resized
+
 
 # shared memory write helper
 def _write_frame_to_slot(shm, idx, frame, frame_shape, frame_bytes):
@@ -46,6 +49,7 @@ def _write_frame_to_slot(shm, idx, frame, frame_shape, frame_bytes):
         interp = cv2.INTER_AREA if frame.shape[0] > frame_shape[0] else cv2.INTER_LINEAR
         frame = cv2.resize(frame, (frame_shape[1], frame_shape[0]), interpolation=interp)
     np.copyto(dst, frame)
+
 
 def _render_transform(letterbox_params, native_h, native_w, display_shape):
     """

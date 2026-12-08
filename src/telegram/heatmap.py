@@ -2,6 +2,7 @@
 # mypy: ignore-errors
 
 import io
+
 from PIL import Image, ImageDraw, ImageFilter
 
 
@@ -107,7 +108,9 @@ def generate_heatmap_image(
         else:
             r = 255
             g = int(100 - (val - 0.5) * 2 * 100)
-        draw.line([(legend_x + i, legend_y), (legend_x + i, legend_y + legend_height)], fill=(r, g, 0))
+        draw.line(
+            [(legend_x + i, legend_y), (legend_x + i, legend_y + legend_height)], fill=(r, g, 0)
+        )
 
     draw.text((legend_x, legend_y - 12), "Low", fill=(154, 160, 166))
     draw.text((legend_x + legend_width - 20, legend_y - 12), "High", fill=(154, 160, 166))

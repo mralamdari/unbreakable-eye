@@ -1,0 +1,16 @@
+# Handlers run in the order written here, NOT in the order they were notified.
+# So pull is declared before up on purpose.
+
+- name: Compose pull
+  ansible.builtin.command:
+    cmd: "{{ compose_cmd }} pull"
+    chdir: "{{ app_dir }}"
+  become: true
+  become_user: "{{ ansible_user }}"
+
+- name: Compose up
+  ansible.builtin.command: 
+    cmd: "{{ compose_cmd }} up -d --no-build --remove-orphans"
+    chdir: "{{ app_dir }}"
+  become: true
+  become_user: "{{ ansible_user }}"

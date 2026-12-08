@@ -1,71 +1,84 @@
+import colorsys
 import os
-import cv2
-import time
 import queue
-import psutil
-import numpy as np
-import supervision as sv
-from loguru import logger
+import time
 from collections import defaultdict
-from src.core.config import settings
-from src.vision.factory import get_detector
-from src.vision.utils import create_session, preprocess_crop
-from src.engine.heatmap import HeatmapAccumulator
-from src.engine.overlay import draw_hud, draw_debug_hud, LOITER_COLOR_HEX, UNIDENTIFIED_COLOR_HEX
-from src.engine.shm_utils import frame_view, _letterbox_transform, _write_frame_to_slot_letterboxed,_write_frame_to_slot,_render_transform
-
 
 # fast_min_dist_to_customer is called inside db_writer, not pipeline
 from multiprocessing import shared_memory
-import colorsys
 
+import cv2
+import numpy as np
+import psutil
+import supervision as sv
+from loguru import logger
+
+from src.core.config import settings
+from src.engine.heatmap import HeatmapAccumulator
+from src.engine.overlay import LOITER_COLOR_HEX, UNIDENTIFIED_COLOR_HEX, draw_debug_hud, draw_hud
+from src.engine.shm_utils import (
+    _letterbox_transform,
+    _render_transform,
+    _write_frame_to_slot,
+    _write_frame_to_slot_letterboxed,
+    frame_view,
+)
+from src.vision.factory import get_detector
+from src.vision.utils import create_session, preprocess_crop
 
 # Per-customer visit-count cache for the client-view label. Refreshed from
 # db_writer replies (visit) and local state (dwell). Keyed by customer_id —
 # NOT tracker_id — so it survives tracker switches within a visit.
 _customer_visits: dict[int, int] = {}
 
+
 # Stable per-customer color: same person = same color across ALL cameras,
 # sessions, and tracker id switches. Tracker-based coloring re-rolls every
 # time ByteTrack loses a person (occlusion/bend), which reads as "broken" to
 # a buyer. Hashing the DB customer_id makes color an identity signal.
-def _customer_color_hex(customer_id: int, golden_angle: float =137.508) -> str:
-    hue = (int(customer_id) * golden_angle % 360) /360         # → 0.0–1.0
-    r, g, b = colorsys.hsv_to_rgb(hue, s=0.65, v=0.95)         # → floats 0–1
-    r, g, b = (int(round(c * 255)) for c in (r, g, b))         # → ints 0–255
-    return f"#{r:02X}{g:02X}{b:02X}"                           # → "#7FBF4D"
+def _customer_color_hex(customer_id: int, golden_angle: float = 137.508) -> str:
+    hue = (int(customer_id) * golden_angle % 360) / 360  # → 0.0–1.0
+    r, g, b = colorsys.hsv_to_rgb(hue, s=0.65, v=0.95)  # → floats 0–1
+    r, g, b = (round(c * 255) for c in (r, g, b))  # → ints 0–255
+    return f"#{r:02X}{g:02X}{b:02X}"  # → "#7FBF4D"
+
 
 # settings.PERSON_CLASS_ID = 0  # single source of truth — used both where embedder_worker
-                      # filters+tracks, and as process_frame's default
+# filters+tracks, and as process_frame's default
 SKIP_FRAME = (None, None, None, None)
 
 
 #####################3.2 Loitering detection
-def check_loitering(tracker_id,
-                    current_time,
-                    centroid,
-                    track_positions,
-                    loiter_threshold_pixels = 50,
-                    loiter_time_threshold = 10.0):
+def check_loitering(
+    tracker_id,
+    current_time,
+    centroid,
+    track_positions,
+    loiter_threshold_pixels=50,
+    loiter_time_threshold=10.0,
+):
     positions = track_positions[tracker_id]
     # remove old entries older than loiter_time_threshold
     while positions and positions[0][0] < current_time - loiter_time_threshold:
         positions.pop(0)
     positions.append((current_time, centroid))
-    
+
     if len(positions) >= 2:
         first_pos = positions[0][1]
         displacement = np.linalg.norm(np.array(centroid) - np.array(first_pos))
         duration = current_time - positions[0][0]
         if displacement < loiter_threshold_pixels and duration >= loiter_time_threshold:
             return True
-    return False    
+    return False
+
 
 def normal_detections_subset(dets: sv.Detections, idxs: list[int]) -> sv.Detections:
     """Return a copy of `dets` containing only the given indices (preserves
     tracker_id so TraceAnnotator draws each person's own trail)."""
     sub = dets[np.array(idxs, dtype=int)]
     return sub
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # SHARED EMBEDDING WORKER
 #
@@ -74,7 +87,7 @@ def normal_detections_subset(dets: sv.Detections, idxs: list[int]) -> sv.Detecti
 # This eliminates the per-camera ONNX session that was causing OOM crashes.
 # ─────────────────────────────────────────────────────────────────────────────
 def shared_embedder_worker(
-    embed_input_queue,    # mp.Queue: (request_id, cam_id, crops_onnx, crop_meta)
+    embed_input_queue,  # mp.Queue: (request_id, cam_id, crops_onnx, crop_meta)
     embed_output_queues,  # dict[cam_id -> mp.Queue]: results back to each embedder
     stop_event,
 ):
@@ -83,13 +96,14 @@ def shared_embedder_worker(
     Receives crops from all embedder_workers, runs batched inference,
     routes embeddings back to each camera's embedder_worker.
     """
-    pin_process([4,5])
+    pin_process([4, 5])
     logger.info("shared_embedder_worker starting, loading OSNet session...")
     try:
         # Resolve the Re-ID model through model_resolver: prefers a local
         # ReID-trained OSNet (models/osnet/*.onnx), errors with clear
         # instructions if only the useless ImageNet model is present.
         from src.vision.model_resolver import _resolve_reid_model_path
+
         reid_model_path = _resolve_reid_model_path()
         embedder_session = create_session(reid_model_path, num_threads=2)
     except Exception as e:
@@ -107,14 +121,19 @@ def shared_embedder_worker(
         if request_id is None:
             break  # shutdown signal
 
-        
         if crops_onnx:
             try:
-                batch = np.stack(crops_onnx, axis=0)   # (N, 3, 256, 128) instead of N separate (1, 3, 256, 128) calls
+                batch = np.stack(
+                    crops_onnx, axis=0
+                )  # (N, 3, 256, 128) instead of N separate (1, 3, 256, 128) calls
                 embeddings = embedder_session.run(None, {"input": batch})[0]
-                logger.info(f"Shared embedder: inferred {len(embeddings)} embeddings for cam {cam_id}")
+                logger.info(
+                    f"Shared embedder: inferred {len(embeddings)} embeddings for cam {cam_id}"
+                )
             except Exception as e:
-                logger.error(f"Shared embedder inference failed for cam {cam_id}: {e}", exc_info=True)
+                logger.error(
+                    f"Shared embedder inference failed for cam {cam_id}: {e}", exc_info=True
+                )
                 embeddings = np.array([])
         else:
             embeddings = np.array([])
@@ -127,6 +146,7 @@ def shared_embedder_worker(
             continue
 
     logger.info("Shared embedding worker stopped")
+
 
 # ─────────────────────────────────────────────────────────────────────────
 # CLIENT-FACING OVERLAY CONFIG
@@ -153,12 +173,13 @@ def shared_embedder_worker(
 SHOW_DEBUG_INFO = settings.SHOW_DEBUG_OVERLAY
 
 # ── Track lifecycle helpers (used by process_frame) ──────────────────────────
-HANDOFF_WINDOW = 3.0    # seconds - a bend or brief occlusion
+HANDOFF_WINDOW = 3.0  # seconds - a bend or brief occlusion
 HANDOFF_RADIUS = 120.0  # px (inference resolution) - new track must appear near the dead one
 
 
-def _release_dead_trackers(active_tids, track_to_customer, last_pos, track_dist,
-                           dead_registry, now_ts):
+def _release_dead_trackers(
+    active_tids, track_to_customer, last_pos, track_dist, dead_registry, now_ts
+):
     """
     Single pass over every tracker id we still hold state for. For each tracker
     that is no longer active: read its last position FIRST, record it in
@@ -208,8 +229,10 @@ def _inherit_from_dead(tracker_ids, track_to_customer, last_pos, dead_registry, 
             logger.info(
                 f"Track handoff: tracker {int(tracker_id)} inherited "
                 f"customer #{dcid} from dead tracker {best_dtid} "
-                f"(dist={best_dist:.0f}px, {now_ts - dtime:.1f}s ago)")
+                f"(dist={best_dist:.0f}px, {now_ts - dtime:.1f}s ago)"
+            )
     return inherited
+
 
 def _lifecycle_state():
     """
@@ -220,9 +243,7 @@ def _lifecycle_state():
     for name in ("_last_known_pos", "_track_dist", "_dead_registry"):
         if not hasattr(process_frame, name):
             setattr(process_frame, name, {})
-    return (process_frame._last_known_pos,
-            process_frame._track_dist,
-            process_frame._dead_registry)
+    return (process_frame._last_known_pos, process_frame._track_dist, process_frame._dead_registry)
 
 
 def pin_process(cores):
@@ -231,23 +252,26 @@ def pin_process(cores):
     except Exception:
         pass
 
+
 class VisionPipeline:
-    def __init__(self,
-                RTSP_URL,
-                CAM_ID,
-                ctx,
-                free_slots,
-                frame_ready_queue,
-                det_queue,
-                stop_event,
-                db_queue,
-                response_queue,
-                analytics_queue=None,
-                alert_queue=None,
-                embed_input_queue=None,
-                embed_output_queue=None,
-                buffer_slots=4):
-                
+    def __init__(
+        self,
+        RTSP_URL,
+        CAM_ID,
+        ctx,
+        free_slots,
+        frame_ready_queue,
+        det_queue,
+        stop_event,
+        db_queue,
+        response_queue,
+        analytics_queue=None,
+        alert_queue=None,
+        embed_input_queue=None,
+        embed_output_queue=None,
+        buffer_slots=4,
+    ):
+
         #         embedder_worker
         #       │
         #       │  puts messages like:
@@ -275,9 +299,6 @@ class VisionPipeline:
         #     Reason 1: SQLite only allows one writer.
         #     Reason 2: Writes are slow, inference can't wait. Pushing to a queue is microseconds.
 
-
-        
-        
         # Queue contracts — do not break these
         # frame_ready_queue : (cam_id: int, idx: int)
         #   reader → batched_detector_worker
@@ -298,19 +319,11 @@ class VisionPipeline:
         # response_queue    : (request_id, customer_id, is_new, dist)  ← match_or_register reply
         #                   | (request_id, dist)                        ← min_dist reply
         #   db_writer_worker → embedder_worker (per-camera queue)
-        
+
         # So the flow of a slot index is:
         #     free_slots → reader → frame_ready_queue → detector → det_queue → embedder → free_slots
         #     It's a ring. The slot number travels through the pipeline tracking which memory slot contains the current frame.
-        
-        
-        
-        
-        
-        
-        
-        
-        
+
         # SLOT RING INVARIANTS — never violate these:
         #
         # 1. Every idx that leaves free_slots MUST eventually return to free_slots.
@@ -333,29 +346,29 @@ class VisionPipeline:
         self.cam_id = CAM_ID
         self.free_slots = free_slots
         self.frame_ready_queue = frame_ready_queue
-        self.det_queue  = det_queue
+        self.det_queue = det_queue
         self.stop_event = stop_event
-        self.db_queue   = db_queue
+        self.db_queue = db_queue
         self.response_queue = response_queue
         self.analytics_queue = analytics_queue
         self.alert_queue = alert_queue
         self.buffer_slots = buffer_slots
 
         # Inference resolution — input ring shared with the detector
-        self.frame_shape = settings.FRAME_SHAPE   # e.g. (512, 512, 3)
+        self.frame_shape = settings.FRAME_SHAPE  # e.g. (512, 512, 3)
         self.frame_bytes = settings.FRAME_BYTES
 
         # Display resolution — output SHM holds one full-res annotated frame
         # The embedder upscales annotated frames to this shape before writing.
-        self.display_shape = settings.DISPLAY_SHAPE   # (1080, 1920, 3)
-        self.display_bytes = settings.DISPLAY_BYTES   # 1920 * 1080 * 3
+        self.display_shape = settings.DISPLAY_SHAPE  # (1080, 1920, 3)
+        self.display_bytes = settings.DISPLAY_BYTES  # 1920 * 1080 * 3
 
-        self.online = True   # reader handles offline state
+        self.online = True  # reader handles offline state
 
         # INPUT SHM: ring buffer at inference resolution
         self.input_shm = shared_memory.SharedMemory(
-            create=True,
-            size=self.frame_bytes * buffer_slots)
+            create=True, size=self.frame_bytes * buffer_slots
+        )
         self.input_shm_name = self.input_shm.name
 
         # NATIVE SHM: ring buffer at display resolution, written by the
@@ -366,17 +379,15 @@ class VisionPipeline:
         # and a bit of shared memory (display_bytes * buffer_slots); zero
         # extra cost to the detector, so it doesn't touch FPS.
         self.native_shm = shared_memory.SharedMemory(
-            create=True,
-            size=self.display_bytes * buffer_slots)
+            create=True, size=self.display_bytes * buffer_slots
+        )
         self.native_shm_name = self.native_shm.name
 
         # OUTPUT SHM: single frame at display resolution (1920×1080)
-        self.output_shm = shared_memory.SharedMemory(
-            create=True,
-            size=self.display_bytes)
+        self.output_shm = shared_memory.SharedMemory(create=True, size=self.display_bytes)
         self.output_shm_name = self.output_shm.name
 
-        self._shm_cleaned_up = False   # guard: prevent double close/unlink
+        self._shm_cleaned_up = False  # guard: prevent double close/unlink
         for i in range(buffer_slots):
             self.free_slots.put(i)
 
@@ -384,7 +395,7 @@ class VisionPipeline:
         # is successfully read from the camera. Readable from the main process
         # via processor.has_frame.value so generate() knows whether to show
         # the offline image or the live stream.
-        self.has_frame = self.ctx.Value('b', 0)
+        self.has_frame = self.ctx.Value("b", 0)
 
         # Shared embedding worker queues
         self.embed_input_queue = embed_input_queue
@@ -435,9 +446,9 @@ class VisionPipeline:
                 self.embed_input_queue,
                 self.embed_output_queue,
             ),
-            daemon=True
+            daemon=True,
         )
-        
+
         self.p_reader = self.ctx.Process(
             target=reader_worker,
             args=(
@@ -456,12 +467,11 @@ class VisionPipeline:
                 self.has_frame,
                 self.alert_queue,
             ),
-            daemon=True
+            daemon=True,
         )
         self.p_reader.start()
         self.p_embedder.start()
 
-        
     def stop(self):
         # Signal THIS camera's reader and embedder only.
         # stop_event is per-camera — calling this never affects other cameras.
@@ -477,28 +487,24 @@ class VisionPipeline:
         except Exception:
             pass
 
-        for proc in (getattr(self, "p_reader", None),
-                     getattr(self, "p_embedder", None)):
+        for proc in (getattr(self, "p_reader", None), getattr(self, "p_embedder", None)):
             if proc is not None and proc.is_alive():
                 proc.join(timeout=3)
                 if proc.is_alive():
                     proc.terminate()
                     proc.join(timeout=3)
                 if proc.is_alive():
-                    proc.kill()          # SIGKILL — last resort
+                    proc.kill()  # SIGKILL — last resort
                     proc.join(timeout=2)
 
         self._cleanup_shm()
 
     def get_latest_frame(self):
         """Return a copy of the latest annotated frame at display resolution."""
-        frame = np.ndarray(
-            self.display_shape,
-            dtype=np.uint8,
-            buffer=self.output_shm.buf
-        )
+        frame = np.ndarray(self.display_shape, dtype=np.uint8, buffer=self.output_shm.buf)
         return frame.copy()
-    
+
+
 def process_frame(
     frame,
     detections,
@@ -535,8 +541,8 @@ def process_frame(
     alert_limiter=None,
     precomputed_embeddings=None,
     precomputed_crop_meta=None,
-    queue_detectors=None,     # {zone_id: QueueDetector} — Phase 4
-    queue_zone_names=None,    # {zone_id: str} — Phase 4
+    queue_detectors=None,  # {zone_id: QueueDetector} — Phase 4
+    queue_zone_names=None,  # {zone_id: str} — Phase 4
 ):
     # `frame` stays at native inference resolution end-to-end — it's what
     # embedding crops and zone/dwell logic are computed against, exactly as
@@ -558,8 +564,12 @@ def process_frame(
 
         if SHOW_DEBUG_INFO:
             annotated = draw_debug_hud(
-                render_base.copy(), cam_id, fps_monitor.fps,
-                in_frame_count=0, unique_visitor_count=len(unique_visitors), loiter_count=0,
+                render_base.copy(),
+                cam_id,
+                fps_monitor.fps,
+                in_frame_count=0,
+                unique_visitor_count=len(unique_visitors),
+                loiter_count=0,
             )
         else:
             annotated = draw_hud(render_base.copy(), cam_label, in_store_count=0, alert_count=0)
@@ -567,14 +577,14 @@ def process_frame(
 
     # # ── 1. Filter & Track
     # Already done on the embedder_worker
-    
+
     # ── 2. Zone analytics ──
     for zone_idx, (zone, zone_annotator, zone_box_ann) in enumerate(
-            zip(zones, zone_annotators, zone_box_annotators)):
+        zip(zones, zone_annotators, zone_box_annotators)
+    ):
         mask = zone.trigger(detections=detections)
         detections_in_zone = detections[mask] if isinstance(mask, np.ndarray) else mask
-        inside_now = set(
-            tid for tid in detections_in_zone.tracker_id if tid is not None)
+        inside_now = {tid for tid in detections_in_zone.tracker_id if tid is not None}
 
         zone_dwell_start = dwell_start.setdefault(zone_idx, {})
         zone_dwell_total = dwell_total.setdefault(zone_idx, defaultdict(float))
@@ -587,8 +597,10 @@ def process_frame(
             if qd is not None and qd.update(len(inside_now), time.time()):
                 qz_name = queue_zone_names.get(qz_id, f"zone {qz_id}")
                 from src.engine.alerts import emit_queue_alert
-                emit_queue_alert(alert_queue, cam_id, qz_name,
-                                 len(inside_now), qd.sustained_sec, alert_limiter)
+
+                emit_queue_alert(
+                    alert_queue, cam_id, qz_name, len(inside_now), qd.sustained_sec, alert_limiter
+                )
 
         for tid in inside_now:
             if tid not in zone_dwell_start:
@@ -596,15 +608,22 @@ def process_frame(
                 # Emit zone enter event
                 if analytics_queue is not None:
                     try:
-                        analytics_queue.put_nowait(("zone_event", {
-                            "zone_id": zone_ids[zone_idx] if zone_ids and zone_idx < len(zone_ids) else zone_idx,
-                            "camera_id": cam_id,
-                            "tracker_id": int(tid),
-                            "customer_id": track_to_customer.get(tid),
-                            "event_type": "enter",
-                            "timestamp": time.time(),
-                            "dwell_seconds": 0,
-                        }))
+                        analytics_queue.put_nowait(
+                            (
+                                "zone_event",
+                                {
+                                    "zone_id": zone_ids[zone_idx]
+                                    if zone_ids and zone_idx < len(zone_ids)
+                                    else zone_idx,
+                                    "camera_id": cam_id,
+                                    "tracker_id": int(tid),
+                                    "customer_id": track_to_customer.get(tid),
+                                    "event_type": "enter",
+                                    "timestamp": time.time(),
+                                    "dwell_seconds": 0,
+                                },
+                            )
+                        )
                     except Exception:
                         pass
         for tid in list(zone_dwell_start.keys()):
@@ -614,15 +633,22 @@ def process_frame(
                 # Emit zone exit event
                 if analytics_queue is not None:
                     try:
-                        analytics_queue.put_nowait(("zone_event", {
-                            "zone_id": zone_ids[zone_idx] if zone_ids and zone_idx < len(zone_ids) else zone_idx,
-                            "camera_id": cam_id,
-                            "tracker_id": int(tid),
-                            "customer_id": track_to_customer.get(tid),
-                            "event_type": "exit",
-                            "timestamp": time.time(),
-                            "dwell_seconds": elapsed,
-                        }))
+                        analytics_queue.put_nowait(
+                            (
+                                "zone_event",
+                                {
+                                    "zone_id": zone_ids[zone_idx]
+                                    if zone_ids and zone_idx < len(zone_ids)
+                                    else zone_idx,
+                                    "camera_id": cam_id,
+                                    "tracker_id": int(tid),
+                                    "customer_id": track_to_customer.get(tid),
+                                    "event_type": "exit",
+                                    "timestamp": time.time(),
+                                    "dwell_seconds": elapsed,
+                                },
+                            )
+                        )
                     except Exception:
                         pass
                 logger.debug(f"Tracker {tid} left zone {zone_idx} after {elapsed:.1f}s")
@@ -648,7 +674,7 @@ def process_frame(
     scale_x, scale_y, offset_x, offset_y = scale
     now = time.time()
     for det in detections:
-        det_box, det_mask, det_conf, class_id, tracker_id, data = det
+        det_box, _det_mask, det_conf, _class_id, tracker_id, _data = det
         if tracker_id is None:
             continue
         cx = (det_box[0] + det_box[2]) / 2
@@ -663,45 +689,57 @@ def process_frame(
         if analytics_queue is not None and _last_det_event.get(tracker_id, 0) < now - 1.0:
             _last_det_event[tracker_id] = now
             try:
-                analytics_queue.put_nowait(("detection", {
-                    "camera_id": cam_id,
-                    "tracker_id": int(tracker_id),
-                    "customer_id": track_to_customer.get(tracker_id),
-                    "timestamp": now,
-                    "bbox_x1": float(det_box[0]), "bbox_y1": float(det_box[1]),
-                    "bbox_x2": float(det_box[2]), "bbox_y2": float(det_box[3]),
-                    "confidence": float(det_conf),
-                    "center_x": float(cx), "center_y": float(cy),
-                    "zone_id": None,
-                    "velocity_x": 0, "velocity_y": 0,
-                }))
+                analytics_queue.put_nowait(
+                    (
+                        "detection",
+                        {
+                            "camera_id": cam_id,
+                            "tracker_id": int(tracker_id),
+                            "customer_id": track_to_customer.get(tracker_id),
+                            "timestamp": now,
+                            "bbox_x1": float(det_box[0]),
+                            "bbox_y1": float(det_box[1]),
+                            "bbox_x2": float(det_box[2]),
+                            "bbox_y2": float(det_box[3]),
+                            "confidence": float(det_conf),
+                            "center_x": float(cx),
+                            "center_y": float(cy),
+                            "zone_id": None,
+                            "velocity_x": 0,
+                            "velocity_y": 0,
+                        },
+                    )
+                )
             except Exception:
                 pass
-       
+
         if check_loitering(tracker_id, now, center_point, track_positions):
             loitering_tracker_ids.add(tracker_id)
             # Emit loitering alert
             if alert_queue is not None and alert_limiter is not None:
                 from src.engine.alerts import emit_loitering_alert
+
                 duration = now - track_positions[tracker_id][0][0]
                 emit_loitering_alert(
-                    alert_queue, cam_id, tracker_id,
+                    alert_queue,
+                    cam_id,
+                    tracker_id,
                     track_to_customer.get(tracker_id),
-                    duration, alert_limiter,
+                    duration,
+                    alert_limiter,
                 )
 
         unique_visitors.add(tracker_id)
         if run_embedding and settings.REID_ENABLED:
             input_tensor, crop_box, center_point, bbox_w, bbox_h, crop_flag = preprocess_crop(
-                frame, det_box,
-                model_input_size=(256, 128),
-                torso_ratio=settings.TORSO_RATIO)
+                frame, det_box, model_input_size=(256, 128), torso_ratio=settings.TORSO_RATIO
+            )
             if not crop_flag:
                 crops_onnx.append(input_tensor)
-                crop_meta.append((
-                    crop_box, center_point, bbox_w, bbox_h,
-                    int(tracker_id), det_conf))  
-                   
+                crop_meta.append(
+                    (crop_box, center_point, bbox_w, bbox_h, int(tracker_id), det_conf)
+                )
+
         process_frame._last_det_event = _last_det_event
 
     # ── 3b. Track lifecycle + handoff (BoT-SORT style re-activation) ──────────
@@ -714,19 +752,22 @@ def process_frame(
     now_ts = time.time()
     _release_dead_trackers(_active_tids, track_to_customer, _lk, _td, _dead_registry, now_ts)
     _inherited = _inherit_from_dead(
-        detections.tracker_id, track_to_customer, _lk, _dead_registry, now_ts)
+        detections.tracker_id, track_to_customer, _lk, _dead_registry, now_ts
+    )
 
     # ── 4. Embedding & Re-ID ──
     # Build as a dict: tracker_id -> label string
     # This avoids any index mismatch — we join to detections later by tracker_id
-    label_map = {}   # tracker_id -> label string
+    label_map = {}  # tracker_id -> label string
 
     # Use pre-computed embeddings from shared worker, or compute locally
     if precomputed_embeddings is not None and precomputed_crop_meta is not None:
         embeddings = precomputed_embeddings
         crop_meta = precomputed_crop_meta
     elif crops_onnx and run_embedding and embedder_session is not None:
-        batch = np.stack(crops_onnx, axis=0)   # (N, 3, 256, 128) instead of N separate (1, 3, 256, 128) calls
+        batch = np.stack(
+            crops_onnx, axis=0
+        )  # (N, 3, 256, 128) instead of N separate (1, 3, 256, 128) calls
         embeddings = embedder_session.run(None, {"input": batch})[0]
     else:
         embeddings = None
@@ -736,15 +777,12 @@ def process_frame(
         for i, emb in enumerate(embeddings):
             emb = emb.flatten()
             emb = emb / (np.linalg.norm(emb) + 1e-8)
-            bbox, center_point, bbox_w, bbox_h, tracker_id, confidence_score = crop_meta[i]
+            _bbox, center_point, bbox_w, bbox_h, tracker_id, confidence_score = crop_meta[i]
 
             if tracker_id in track_to_customer:
                 customer_id = track_to_customer[tracker_id]
                 request_id = f"dist_{cam_id}_{tracker_id}_{time.time()}"
-                db_queue.put((
-                    "min_dist_to_customer",
-                    emb, customer_id, request_id, cam_id
-                ))
+                db_queue.put(("min_dist_to_customer", emb, customer_id, request_id, cam_id))
                 # Drain until we find OUR response, bounded by a total deadline.
                 # Avoids the for/else + 10-iteration bug where a stale-response
                 # flood silently discards the real reply.
@@ -768,10 +806,24 @@ def process_frame(
                     continue
 
                 if min_dist > settings.DIVERSITY_THRESHOLD:
-                    logger.debug(f"Storing new embedding for customer {customer_id} (dist={min_dist:.3f})")
-                    db_queue.put(("store_embedding", customer_id, cam_id, emb,
-                                  time.time(), center_point, bbox_w, bbox_h,
-                                  confidence_score, int(tracker_id), settings.EMA_ALPHA))
+                    logger.debug(
+                        f"Storing new embedding for customer {customer_id} (dist={min_dist:.3f})"
+                    )
+                    db_queue.put(
+                        (
+                            "store_embedding",
+                            customer_id,
+                            cam_id,
+                            emb,
+                            time.time(),
+                            center_point,
+                            bbox_w,
+                            bbox_h,
+                            confidence_score,
+                            int(tracker_id),
+                            settings.EMA_ALPHA,
+                        )
+                    )
                 else:
                     logger.debug(f"Customer {customer_id} matched (dist={min_dist:.3f})")
                     db_queue.put(("update_customer_last_seen", customer_id, time.time()))
@@ -792,15 +844,22 @@ def process_frame(
                 # camera — the final disambiguator for two strangers in the
                 # same outfit standing near each other (both alive, one spot):
                 # an owned customer can't be claimed by a second tracker.
-                owned_ids = {
-                    cid for tid, cid in track_to_customer.items() if tid != tracker_id
-                }
-                db_queue.put((
-                    "match_or_register",
-                    emb, cam_id, time.time(), request_id,
-                    center_point, bbox_w, bbox_h, tracker_id, confidence_score,
-                    owned_ids,
-                ))
+                owned_ids = {cid for tid, cid in track_to_customer.items() if tid != tracker_id}
+                db_queue.put(
+                    (
+                        "match_or_register",
+                        emb,
+                        cam_id,
+                        time.time(),
+                        request_id,
+                        center_point,
+                        bbox_w,
+                        bbox_h,
+                        tracker_id,
+                        confidence_score,
+                        owned_ids,
+                    )
+                )
                 # Wait for OUR response, draining stale replies from prior
                 # pipeline runs along the way. The old code used a bounded
                 # for-loop with a `for/else: continue` that silently dropped
@@ -833,7 +892,8 @@ def process_frame(
 
                 logger.info(
                     f"Tracker {tracker_id} cam={cam_id} bound to customer #{customer_id} "
-                    f"(is_new={is_new}, dist={match_dist:.3f})")
+                    f"(is_new={is_new}, dist={match_dist:.3f})"
+                )
 
                 # Upper-body fallback (Fix 4): when the full-body match was
                 # weak (dist > REID_THRESHOLD, meaning we only accepted via a
@@ -845,32 +905,48 @@ def process_frame(
                 # new registrations with no history to match against).
                 if not is_new and match_dist > settings.REID_THRESHOLD:
                     _t_tensor, _t_box, _t_ctr, _tw, _th, _t_flag = preprocess_crop(
-                        frame, det_box, model_input_size=(256, 128), torso_ratio=settings.TORSO_RATIO)
+                        frame,
+                        det_box,
+                        model_input_size=(256, 128),
+                        torso_ratio=settings.TORSO_RATIO,
+                    )
                     if not _t_flag and embedder_session is not None:
                         try:
-                            _t_emb = embedder_session.run(
-                                None, {"input": _t_tensor[np.newaxis]})[0][0].flatten()
+                            _t_emb = embedder_session.run(None, {"input": _t_tensor[np.newaxis]})[
+                                0
+                            ][0].flatten()
                             _t_emb = _t_emb / (np.linalg.norm(_t_emb) + 1e-8)
                             _t_req = f"tmatch_{cam_id}_{tracker_id}_{time.time()}"
-                            db_queue.put((
-                                "match_or_register",
-                                _t_emb, cam_id, time.time(), _t_req,
-                                center_point, _tw, _th, tracker_id,
-                                confidence_score, owned_ids))
+                            db_queue.put(
+                                (
+                                    "match_or_register",
+                                    _t_emb,
+                                    cam_id,
+                                    time.time(),
+                                    _t_req,
+                                    center_point,
+                                    _tw,
+                                    _th,
+                                    tracker_id,
+                                    confidence_score,
+                                    owned_ids,
+                                )
+                            )
                             _t_deadline = time.time() + 3.0
                             while time.time() < _t_deadline:
                                 try:
-                                    _trid, _tcid, _tnew, _tdist = \
-                                        response_queue.get(timeout=_t_deadline - time.time())
+                                    _trid, _tcid, _tnew, _tdist = response_queue.get(
+                                        timeout=_t_deadline - time.time()
+                                    )
                                 except queue.Empty:
                                     break
                                 if _trid == _t_req:
-                                    if _tcid is not None and not _tnew \
-                                            and _tdist < match_dist:
+                                    if _tcid is not None and not _tnew and _tdist < match_dist:
                                         logger.info(
                                             f"Torso fallback: tracker {tracker_id} "
                                             f"re-bound #{customer_id} -> #{_tcid} "
-                                            f"(dist {match_dist:.3f} -> {_tdist:.3f})")
+                                            f"(dist {match_dist:.3f} -> {_tdist:.3f})"
+                                        )
                                         customer_id = _tcid
                                         match_dist = _tdist
                                         track_to_customer[tracker_id] = _tcid
@@ -883,9 +959,21 @@ def process_frame(
                 process_frame._track_dist = _tdist
                 track_to_customer[tracker_id] = customer_id
                 if not is_new and match_dist > settings.DIVERSITY_THRESHOLD:
-                    db_queue.put(("store_embedding", customer_id, cam_id, emb,
-                                  time.time(), center_point, bbox_w, bbox_h,
-                                  0.0, int(tracker_id), settings.EMA_ALPHA))
+                    db_queue.put(
+                        (
+                            "store_embedding",
+                            customer_id,
+                            cam_id,
+                            emb,
+                            time.time(),
+                            center_point,
+                            bbox_w,
+                            bbox_h,
+                            0.0,
+                            int(tracker_id),
+                            settings.EMA_ALPHA,
+                        )
+                    )
                 else:
                     db_queue.put(("update_customer_last_seen", customer_id, time.time()))
 
@@ -897,7 +985,8 @@ def process_frame(
                 )
 
             label_map[tracker_id] = (
-                f"#Track:{int(tracker_id)} {confidence_score:.2f} ID:{customer_id}")
+                f"#Track:{int(tracker_id)} {confidence_score:.2f} ID:{customer_id}"
+            )
 
     # ── 5. Build labels aligned to detections ──
     # One label per detection, in the same order as detections.
@@ -933,7 +1022,7 @@ def process_frame(
             # Known from a previous frame, no fresh embedding this frame
             if SHOW_DEBUG_INFO:
                 labels.append(f"#Track: {int(tracker_id)} ID# {customer_id} Conf# {det_conf:.2f}")
-                
+
             else:
                 visits = _customer_visits.get(customer_id, 1)
                 visit_str = "new" if visits <= 1 else f"{visits} visits"
@@ -941,7 +1030,7 @@ def process_frame(
                 if tracker_id in zone0_dwell_start:
                     dwell_str = f" • {now_ts - zone0_dwell_start[tracker_id]:.0f}s in zone"
                 labels.append(f"ID# {customer_id} • {visit_str}{dwell_str}")
-                
+
         else:
             # Tracker exists but not yet identified (first appearance, crop was
             # bad), or Re-ID is disabled (presence mode). Client view shows the
@@ -966,7 +1055,7 @@ def process_frame(
                 if tracker_id in zone0_dwell_start:
                     suffix += f" {now_ts - zone0_dwell_start[tracker_id]:.0f}s"
                 if tracker_id in loitering_tracker_ids:
-                    suffix += " LOITER"   # plain ASCII — cv2's Hershey font can't render symbols
+                    suffix += " LOITER"  # plain ASCII — cv2's Hershey font can't render symbols
             augmented.append(label + suffix)
         labels = augmented
 
@@ -976,8 +1065,8 @@ def process_frame(
     # resolution `detections` and is untouched by this.
     if len(detections) > 0:
         display_xyxy = detections.xyxy.astype(np.float32) * np.array(
-            [scale_x, scale_y, scale_x, scale_y], dtype=np.float32) - np.array(
-            [offset_x, offset_y, offset_x, offset_y], dtype=np.float32)
+            [scale_x, scale_y, scale_x, scale_y], dtype=np.float32
+        ) - np.array([offset_x, offset_y, offset_x, offset_y], dtype=np.float32)
     else:
         display_xyxy = detections.xyxy
     display_detections = sv.Detections(
@@ -1025,15 +1114,15 @@ def process_frame(
                     sel = sv.Color.from_hex(hex_color)
                     sub = normal_detections_subset(normal_dets, idxs)
                     corner = sv.BoxCornerAnnotator(
-                        color=sel, thickness=corner_annotator.thickness,
+                        color=sel,
+                        thickness=corner_annotator.thickness,
                         corner_length=corner_annotator.corner_length,
                     )
                     # NOTE: TraceAnnotator stores its length inside
                     # self.trace.max_size (no .trace_length attribute).
                     trace = sv.TraceAnnotator(
                         color=sel,
-                        trace_length=getattr(
-                            trace_annotator.trace, "max_size", 30),
+                        trace_length=getattr(trace_annotator.trace, "max_size", 30),
                         thickness=trace_annotator.thickness,
                     )
                     annotated = trace.annotate(annotated, sub)
@@ -1041,11 +1130,11 @@ def process_frame(
 
                 # Labels under boxes (per-customer text)
                 label_ann = sv.LabelAnnotator(
-                    color=sv.Color.WHITE, text_color=sv.Color.BLACK,
+                    color=sv.Color.WHITE,
+                    text_color=sv.Color.BLACK,
                     text_position=sv.Position.BOTTOM_CENTER,
                 )
-                annotated = label_ann.annotate(
-                    annotated, normal_dets, normal_labels)
+                annotated = label_ann.annotate(annotated, normal_dets, normal_labels)
 
             if len(loiter_dets) > 0:
                 annotated = loiter_trace_annotator.annotate(annotated, loiter_dets)
@@ -1062,7 +1151,9 @@ def process_frame(
 
     if SHOW_DEBUG_INFO:
         annotated = draw_debug_hud(
-            annotated, cam_id, fps_monitor.fps,
+            annotated,
+            cam_id,
+            fps_monitor.fps,
             in_frame_count=len(detections),
             unique_visitor_count=len(unique_visitors),
             loiter_count=len(loitering_tracker_ids),
@@ -1083,8 +1174,8 @@ def process_frame(
     if blur_annotator is not None and settings.PRIVACY_BLUR and len(display_detections) > 0:
         annotated = blur_annotator.annotate(scene=annotated, detections=display_detections)
 
-
     return annotated
+
 
 # How the backoff works:
 # First failure → wait 1 s, then retry.
@@ -1093,20 +1184,22 @@ def process_frame(
 # … up to a maximum of 60 s.
 # As soon as a frame is read successfully, consecutive_failures resets to 0.
 # During the wait, the thread is sleeping – it consumes almost zero CPU.
-def reader_worker(rtsp_url,
-                  cam_id,
-                  shm_name,
-                  native_shm_name,
-                  frame_shape,
-                  frame_bytes,
-                  display_shape,
-                  display_bytes,
-                  free_slots,
-                  frame_ready_queue,
-                  det_queue,
-                  stop_event,
-                  has_frame,
-                  alert_queue=None):
+def reader_worker(
+    rtsp_url,
+    cam_id,
+    shm_name,
+    native_shm_name,
+    frame_shape,
+    frame_bytes,
+    display_shape,
+    display_bytes,
+    free_slots,
+    frame_ready_queue,
+    det_queue,
+    stop_event,
+    has_frame,
+    alert_queue=None,
+):
     pin_process([0])
     shm = shared_memory.SharedMemory(name=shm_name)
     native_shm = shared_memory.SharedMemory(name=native_shm_name)
@@ -1120,7 +1213,7 @@ def reader_worker(rtsp_url,
     online = False
     consecutive_failures = 0
     max_backoff = 60.0
-    FREEZE_TIMEOUT = 5.0   # seconds without a new frame → treat as failure
+    FREEZE_TIMEOUT = 5.0  # seconds without a new frame → treat as failure
     last_frame_time = time.time()
 
     def _open_capture(url):
@@ -1137,18 +1230,17 @@ def reader_worker(rtsp_url,
         # This is the critical setting for real-time RTSP playback speed.
         c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         return c
-    
+
     # One-time — must use the camera's REAL native resolution (yours is
     # 1280x720). Fix settings.NATIVE_HEIGHT/NATIVE_WIDTH to 720/1280 first —
     # this transform is silently wrong if that still says 1080/1920.
     letterbox_params = _letterbox_transform(
-        settings.NATIVE_HEIGHT, settings.NATIVE_WIDTH,
-        frame_shape[0], frame_shape[1]
+        settings.NATIVE_HEIGHT, settings.NATIVE_WIDTH, frame_shape[0], frame_shape[1]
     )
 
     # NOTE: pred recording lives in embedder_worker (opt-in via PRED_RECORD_ENABLED),
     # not here — reader only moves bytes.
-        
+
     while not stop_event.is_set():
         if not online:
             if cap is not None:
@@ -1159,7 +1251,7 @@ def reader_worker(rtsp_url,
                 first_attempt = False
                 sleep_time = 0
             else:
-                sleep_time = min(1.0 * (2 ** consecutive_failures), max_backoff)
+                sleep_time = min(1.0 * (2**consecutive_failures), max_backoff)
 
             stop_event.wait(sleep_time)
             if stop_event.is_set():
@@ -1186,6 +1278,7 @@ def reader_worker(rtsp_url,
             # Emit camera offline alert
             if consecutive_failures == 3 and alert_queue is not None:
                 from src.engine.alerts import AlertRateLimiter, emit_camera_offline_alert
+
                 _offline_limiter = AlertRateLimiter(cooldown_seconds=300)
                 emit_camera_offline_alert(alert_queue, cam_id, 15, _offline_limiter)
             try:
@@ -1217,10 +1310,11 @@ def reader_worker(rtsp_url,
         try:
             idx = free_slots.get_nowait()
         except queue.Empty:
-            continue   # drop frame; don't stall
+            continue  # drop frame; don't stall
 
-
-        _write_frame_to_slot_letterboxed(shm, idx, frame, frame_shape, frame_bytes, letterbox_params)
+        _write_frame_to_slot_letterboxed(
+            shm, idx, frame, frame_shape, frame_bytes, letterbox_params
+        )
         # Same source frame, resized (usually downscaled, since `frame` is
         # most likely the stream's real resolution — see note above) to
         # display resolution instead of inference resolution. This is what
@@ -1238,6 +1332,7 @@ def reader_worker(rtsp_url,
         cap.release()
     shm.close()
     native_shm.close()
+
 
 def embedder_worker(
     input_shm_name,
@@ -1259,7 +1354,7 @@ def embedder_worker(
     embed_input_queue=None,
     embed_output_queue=None,
 ):
-    pin_process([4,5])
+    pin_process([4, 5])
     input_shm = shared_memory.SharedMemory(name=input_shm_name)
     native_shm = shared_memory.SharedMemory(name=native_shm_name)
     output_shm = shared_memory.SharedMemory(name=output_shm_name)
@@ -1269,51 +1364,60 @@ def embedder_worker(
     # placeholder that's still better than nothing on a client-facing feed.
     cam_label = f"CAM {cam_id}"
     track_to_customer = {}
-    unique_visitors = set()   # persists across frames — counts unique tracker IDs seen
-    track_positions = defaultdict(list)   # local to this process — not shared
-    tracker = sv.ByteTrack(lost_track_buffer=120) # 120 frames ==> This stops the tracker from killing a track when a person is briefly occluded or missed by the detector.
+    unique_visitors = set()  # persists across frames — counts unique tracker IDs seen
+    track_positions = defaultdict(list)  # local to this process — not shared
+    tracker = sv.ByteTrack(
+        lost_track_buffer=120
+    )  # 120 frames ==> This stops the tracker from killing a track when a person is briefly occluded or missed by the detector.
 
     # Heatmap accumulator — one per camera, accumulates person positions over time
     heatmap_accumulator = HeatmapAccumulator(
-        width=settings.DISPLAY_SHAPE[1],
-        height=settings.DISPLAY_SHAPE[0]
+        width=settings.DISPLAY_SHAPE[1], height=settings.DISPLAY_SHAPE[0]
     )
     fps_monitor = sv.FPSMonitor()
 
     # Line/text weight scaled to display resolution — thickness=1 is fine at
     # 512×512 but reads as a hairline once the frame is at 1920×1080.
-    dh_px, dw_px, _ = display_shape
+    dh_px, _dw_px, _ = display_shape
     line_thickness = max(2, round(dh_px * 0.0028))
     corner_len = round(dh_px * 0.025)
 
-    palette = sv.ColorPalette.from_hex(
-            [_customer_color_hex(i) for i in range(8)])
+    palette = sv.ColorPalette.from_hex([_customer_color_hex(i) for i in range(8)])
     loiter_color = sv.Color.from_hex(LOITER_COLOR_HEX)
 
     # Old ops/debug annotators (SHOW_DEBUG_INFO=True) — now colored by track
     # too instead of by class, so even the debug view doesn't paint every
     # person the same magenta.
     color = palette
-    box_annotator = sv.BoxAnnotator(color=color, color_lookup=sv.ColorLookup.TRACK,
-                                     thickness=line_thickness)
-    trace_annotator = sv.TraceAnnotator(color=color, color_lookup=sv.ColorLookup.TRACK,
-                                         trace_length=30, thickness=line_thickness)
-    label_annotator = sv.LabelAnnotator(color=color, color_lookup=sv.ColorLookup.TRACK,
-                                         text_color=sv.Color.BLACK)
+    box_annotator = sv.BoxAnnotator(
+        color=color, color_lookup=sv.ColorLookup.TRACK, thickness=line_thickness
+    )
+    trace_annotator = sv.TraceAnnotator(
+        color=color, color_lookup=sv.ColorLookup.TRACK, trace_length=30, thickness=line_thickness
+    )
+    label_annotator = sv.LabelAnnotator(
+        color=color, color_lookup=sv.ColorLookup.TRACK, text_color=sv.Color.BLACK
+    )
 
     # Client-facing annotators — corner brackets instead of solid boxes read
     # as a modern "tracking" indicator rather than a debug bounding box, and
     # they don't visually collide with each other in crowded frames the way
     # filled/labeled boxes did in your screenshots.
     corner_annotator = sv.BoxCornerAnnotator(
-        color=palette, color_lookup=sv.ColorLookup.TRACK,
-        thickness=line_thickness, corner_length=corner_len,
+        color=palette,
+        color_lookup=sv.ColorLookup.TRACK,
+        thickness=line_thickness,
+        corner_length=corner_len,
     )
     loiter_corner_annotator = sv.BoxCornerAnnotator(
-        color=loiter_color, thickness=line_thickness + 1, corner_length=corner_len,
+        color=loiter_color,
+        thickness=line_thickness + 1,
+        corner_length=corner_len,
     )
     loiter_trace_annotator = sv.TraceAnnotator(
-        color=loiter_color, trace_length=30, thickness=line_thickness,
+        color=loiter_color,
+        trace_length=30,
+        thickness=line_thickness,
     )
 
     # Privacy blur annotator — blurs faces when PRIVACY_BLUR is enabled
@@ -1329,8 +1433,9 @@ def embedder_worker(
     dh, dw, _ = display_shape
 
     # Load zones from database
-    from src.engine.zones import ZoneManager
     from src.core.database import get_connection
+    from src.engine.zones import ZoneManager
+
     zone_mgr = ZoneManager()
     with get_connection() as conn:
         db_zones = zone_mgr.load_from_db(conn, cam_id)
@@ -1345,7 +1450,7 @@ def embedder_worker(
         # zone_ids = [None] — a synthetic full-frame zone has no DB row, and
         # zone_events.zone_id has an FK to zones(id). Using 0 violated it and
         # every event was silently dropped by the writer's except block.
-        polygons = [np.array([[0,0],[dw,0],[dw,dh],[0,dh]], dtype=np.int32)]
+        polygons = [np.array([[0, 0], [dw, 0], [dw, dh], [0, dh]], dtype=np.int32)]
         zones = [sv.PolygonZone(polygon=polygon) for polygon in polygons]
         zone_ids = [None]
         logger.info(f"No zones for camera {cam_id}, using full-frame fallback")
@@ -1358,27 +1463,29 @@ def embedder_worker(
 
     # Phase 4 — queue zones (zone_kind='queue'): one QueueDetector per zone
     from src.engine.alerts import QueueDetector
+
     queue_zones = [
         (z, QueueDetector(threshold=3, sustained_sec=60.0, cooldown_sec=600.0))
-        for z in db_zones if getattr(z, "zone_kind", "general") == "queue" and z._sv_zone is not None
+        for z in db_zones
+        if getattr(z, "zone_kind", "general") == "queue" and z._sv_zone is not None
     ]
     if queue_zones:
         logger.info(f"Loaded {len(queue_zones)} queue zone(s) for camera {cam_id}")
 
     zone_annotators = [
         sv.PolygonZoneAnnotator(
-            zone=zone,
-            color=colors.by_idx(index),
-            thickness=1,
-            text_thickness=2,
-            text_scale=1
-        ) for index, zone in enumerate(zones)]
+            zone=zone, color=colors.by_idx(index), thickness=1, text_thickness=2, text_scale=1
+        )
+        for index, zone in enumerate(zones)
+    ]
 
     zone_box_annotators = [
         sv.BoxAnnotator(
             color=colors.by_idx(index),
             thickness=1,
-        ) for index in range(len(zones))]
+        )
+        for index in range(len(zones))
+    ]
 
     # Zone reload tracking
     last_zone_reload = time.time()
@@ -1411,17 +1518,17 @@ def embedder_worker(
 
     # Alert rate limiter
     from src.engine.alerts import AlertRateLimiter
+
     alert_limiter = AlertRateLimiter(cooldown_seconds=300)
     letterbox_params = _letterbox_transform(
-    settings.NATIVE_HEIGHT, settings.NATIVE_WIDTH,
-    frame_shape[0], frame_shape[1]
+        settings.NATIVE_HEIGHT, settings.NATIVE_WIDTH, frame_shape[0], frame_shape[1]
     )
     render_transform = _render_transform(
         letterbox_params, settings.NATIVE_HEIGHT, settings.NATIVE_WIDTH, display_shape
     )
-    
+
     # dwell time tracking
-    dwell_start = {}   # tracker_id -> enter_time
+    dwell_start = {}  # tracker_id -> enter_time
     dwell_total = defaultdict(float)  # tracker_id -> total accumulated seconds
     _last_valid_detections = sv.Detections.empty()
     while not stop_event.is_set():
@@ -1461,7 +1568,7 @@ def embedder_worker(
 
             if raw_detections.class_id is not None:
                 raw_detections = raw_detections[raw_detections.class_id == settings.PERSON_CLASS_ID]
-            
+
             # The ONLY tracker.update_with_detections() call in the whole pipeline now.
             # process_frame() must not call it again — see step 3.
             detections = tracker.update_with_detections(raw_detections)
@@ -1472,7 +1579,9 @@ def embedder_worker(
                     except ModuleNotFoundError:
                         from scripts.gt_store import DetectionRecord  # type: ignore
 
-                    frame_num = _frame_count + 1  # same alignment caveat: use file-replay, not live RTSP
+                    frame_num = (
+                        _frame_count + 1
+                    )  # same alignment caveat: use file-replay, not live RTSP
                     scale, pad_x, pad_y, _, _ = letterbox_params
                     if len(detections) > 0:
                         native_xyxy = detections.xyxy.astype(float).copy()
@@ -1483,17 +1592,29 @@ def embedder_worker(
 
                     image_id = pred_store.insert_image(
                         video_path="clip.mp4",  # cosmetic, just match your GT --video name
-                        frame_num=frame_num, width=settings.NATIVE_WIDTH, height=settings.NATIVE_HEIGHT,
+                        frame_num=frame_num,
+                        width=settings.NATIVE_WIDTH,
+                        height=settings.NATIVE_HEIGHT,
                     )
                     pred_store.ensure_category(settings.PERSON_CLASS_ID, "person")
-                    pred_store.insert_annotations(image_id, settings.NATIVE_WIDTH, settings.NATIVE_HEIGHT, [
-                        DetectionRecord(
-                            category_id=int(detections.class_id[i]),
-                            bbox_xyxy=tuple(native_xyxy[i]),
-                            score=float(detections.confidence[i]) if detections.confidence is not None else None,
-                            extra={"tracker_id": int(detections.tracker_id[i])} if detections.tracker_id is not None else {},
-                        ) for i in range(len(detections))
-                    ])
+                    pred_store.insert_annotations(
+                        image_id,
+                        settings.NATIVE_WIDTH,
+                        settings.NATIVE_HEIGHT,
+                        [
+                            DetectionRecord(
+                                category_id=int(detections.class_id[i]),
+                                bbox_xyxy=tuple(native_xyxy[i]),
+                                score=float(detections.confidence[i])
+                                if detections.confidence is not None
+                                else None,
+                                extra={"tracker_id": int(detections.tracker_id[i])}
+                                if detections.tracker_id is not None
+                                else {},
+                            )
+                            for i in range(len(detections))
+                        ],
+                    )
                 except Exception as e:
                     logger.warning(f"[PRED RECORD] write failed, disabling: {e}")
                     pred_recording_enabled = False
@@ -1538,26 +1659,25 @@ def embedder_worker(
             _gated_detections.append(det)
             _reembed_last[_tid] = _now_gate
 
-        if run_embedding and settings.REID_ENABLED \
-                and embed_input_queue is not None and embed_output_queue is not None:
+        if (
+            run_embedding
+            and settings.REID_ENABLED
+            and embed_input_queue is not None
+            and embed_output_queue is not None
+        ):
             crops_onnx = []
             crop_meta_list = []
             for det in _gated_detections:
-                det_box, det_mask, det_conf, class_id, tracker_id, data = det
+                det_box, _det_mask, det_conf, class_id, tracker_id, data = det
                 input_tensor, crop_box, center_point, bbox_w, bbox_h, crop_flag = preprocess_crop(
-                    frame, det_box,
-                    model_input_size=(256, 128),
-                    torso_ratio=settings.TORSO_RATIO)
-                
+                    frame, det_box, model_input_size=(256, 128), torso_ratio=settings.TORSO_RATIO
+                )
+
                 if not crop_flag:
                     crops_onnx.append(input_tensor)
-                    crop_meta_list.append((
-                        crop_box, center_point, bbox_w, bbox_h,
-                        int(tracker_id), det_conf))
-
-
-
-
+                    crop_meta_list.append(
+                        (crop_box, center_point, bbox_w, bbox_h, int(tracker_id), det_conf)
+                    )
 
             # ── Crop dump (Step 1) — save exactly what OSNet sees ──
             # (dump happens AFTER process_frame below, when we know which
@@ -1585,15 +1705,17 @@ def embedder_worker(
                         # next frame will re-request fresh embeddings.
                         logger.warning(
                             f"Shared embedder stale result for cam {cam_id}: "
-                            f"{result_id} != {request_id}")
+                            f"{result_id} != {request_id}"
+                        )
                         try:
                             while True:
                                 embed_output_queue.get_nowait()
                         except queue.Empty:
                             pass
                 except queue.Empty:
-                    logger.warning(f"Shared embedder TIMEOUT (2s) for camera {cam_id} — "
-                                   f"worker busy or dead")
+                    logger.warning(
+                        f"Shared embedder TIMEOUT (2s) for camera {cam_id} — worker busy or dead"
+                    )
                 except queue.Full:
                     logger.warning(f"embed_input_queue FULL for camera {cam_id}")
 
@@ -1612,10 +1734,10 @@ def embedder_worker(
                     # trigger_line normalizes both supervision APIs to
                     # CUMULATIVE totals; diff against last-seen values.
                     _prev = getattr(lz, "_prev_in", 0), getattr(lz, "_prev_out", 0)
-                    new_in  = in_count  - _prev[0]
+                    new_in = in_count - _prev[0]
                     new_out = out_count - _prev[1]
-                    lz._prev_in = in_count     # type: ignore[attr-defined]
-                    lz._prev_out = out_count   # type: ignore[attr-defined]
+                    lz._prev_in = in_count  # type: ignore[attr-defined]
+                    lz._prev_out = out_count  # type: ignore[attr-defined]
                     if new_in > 0 or new_out > 0:
                         now_ts = time.time()
                         for direction, dets_ in (("in", in_dets), ("out", out_dets)):
@@ -1627,10 +1749,10 @@ def embedder_worker(
                                 if hasattr(dets_, "tracker_id") and dets_.tracker_id is not None:
                                     tid = dets_.tracker_id[i]
                                     cid = track_to_customer.get(tid)
-                                db_queue.put(("record_crossing",
-                                              lz.zone_id, cam_id, direction, now_ts, cid))
-                        logger.debug(
-                            f"Line '{lz.name}' cam={cam_id}: +{new_in} in, +{new_out} out")
+                                db_queue.put(
+                                    ("record_crossing", lz.zone_id, cam_id, direction, now_ts, cid)
+                                )
+                        logger.debug(f"Line '{lz.name}' cam={cam_id}: +{new_in} in, +{new_out} out")
                 except Exception as e:
                     logger.warning(f"Line zone '{lz.name}' trigger failed: {e}")
 
@@ -1706,13 +1828,17 @@ def embedder_worker(
                                 color=colors.by_idx(index),
                                 thickness=1,
                                 text_thickness=2,
-                                text_scale=1
-                            ) for index, zone in enumerate(zones)]
+                                text_scale=1,
+                            )
+                            for index, zone in enumerate(zones)
+                        ]
                         zone_box_annotators = [
                             sv.BoxAnnotator(
                                 color=colors.by_idx(index),
                                 thickness=1,
-                            ) for index in range(len(zones))]
+                            )
+                            for index in range(len(zones))
+                        ]
                         logger.info(f"Reloaded {len(zones)} zones for camera {cam_id}")
                 except Exception as e:
                     logger.error(f"Zone reload failed for camera {cam_id}: {e}")
@@ -1727,13 +1853,14 @@ def embedder_worker(
     native_shm.close()
     output_shm.close()
 
+
 def batched_detector_worker(
-    frame_ready_queue,   # mp.Queue of (cam_id, idx)  — frames ready for detection
-    det_queues,          # dict[cam_id -> mp.Queue]   — where to send results
+    frame_ready_queue,  # mp.Queue of (cam_id, idx)  — frames ready for detection
+    det_queues,  # dict[cam_id -> mp.Queue]   — where to send results
     free_slots_queues,
-    shm_names,           # dict[cam_id -> str]        — shared memory names
-    frame_shape,         # (H, W, C) — same for all cameras
-    frame_bytes,         # int
+    shm_names,  # dict[cam_id -> str]        — shared memory names
+    frame_shape,  # (H, W, C) — same for all cameras
+    frame_bytes,  # int
     stop_event,
     batch_timeout=0.15,  # 150ms — enough for 3 unsynchronized RTSP cameras
 ):
@@ -1744,8 +1871,7 @@ def batched_detector_worker(
     """
     # Attach to all shared memory blocks
     shm_blocks = {
-        cam_id: shared_memory.SharedMemory(name=name)
-        for cam_id, name in shm_names.items()
+        cam_id: shared_memory.SharedMemory(name=name) for cam_id, name in shm_names.items()
     }
     # n_cams is read at spawn time from the dict snapshot — this is the correct
     # number of cameras this detector instance was started for. Do NOT use
@@ -1754,14 +1880,13 @@ def batched_detector_worker(
     # camera is removed and its reader stops producing — but since we restart
     # the batched detector on every add/remove, n_cams is always accurate for
     # the lifetime of this process.
-    n_cams     = len(shm_blocks)
-    detector   = get_detector()   # one YOLO session for ALL cameras
-    max_batch  = min(n_cams, int(os.getenv("MAX_BATCH_SIZE", "8")))
+    n_cams = len(shm_blocks)
+    detector = get_detector()  # one YOLO session for ALL cameras
+    max_batch = min(n_cams, int(os.getenv("MAX_BATCH_SIZE", "8")))
 
     while not stop_event.is_set():
-
         # ── Collect a batch: wait up to batch_timeout for frames ──────────
-        pending = {}   # cam_id -> slot_idx
+        pending = {}  # cam_id -> slot_idx
         deadline = time.time() + batch_timeout
 
         while len(pending) < max_batch:
@@ -1779,23 +1904,23 @@ def batched_detector_worker(
 
         # ── Build frame list in a stable order ───────────────────────────
         cam_order = list(pending.keys())
-        frames    = []
+        frames = []
         for cam_id in cam_order:
-            idx  = pending[cam_id]
-            shm  = shm_blocks[cam_id]
+            idx = pending[cam_id]
+            shm = shm_blocks[cam_id]
             frame = frame_view(shm, frame_shape, frame_bytes, idx)
-            frames.append(frame.copy())   # copy out of shm before inference
+            frames.append(frame.copy())  # copy out of shm before inference
 
         # ── Single batched inference ──────────────────────────────────────
-        detections_list = detector.predict_batch(frames)   # list[sv.Detections]
+        detections_list = detector.predict_batch(frames)  # list[sv.Detections]
 
         # ── Route results back to each camera's det_queue ─────────────────
         logger.debug(f"Batch inference: {len(detections_list)} results from {len(frames)} frames")
         for cam_id, det, frame in zip(cam_order, detections_list, frames):
             idx = pending[cam_id]
-            xyxy       = det.xyxy        if len(det) > 0 else None
-            confidence = det.confidence  if len(det) > 0 else None
-            class_id   = det.class_id   if len(det) > 0 else None
+            xyxy = det.xyxy if len(det) > 0 else None
+            confidence = det.confidence if len(det) > 0 else None
+            class_id = det.class_id if len(det) > 0 else None
             logger.debug(f"  cam={cam_id} idx={idx} detections={len(det) if det else 0}")
             try:
                 # idx is always a real int here — batched detector only

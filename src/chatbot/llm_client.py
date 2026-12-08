@@ -15,11 +15,10 @@ from __future__ import annotations
 
 import json
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from typing import Any
-
-import urllib.request
-import urllib.error
 
 from loguru import logger
 
@@ -29,9 +28,10 @@ from src.core.config import settings
 @dataclass
 class LLMResponse:
     """Result of an LLM call — text + any tool calls the LLM made."""
+
     text: str
-    tool_calls: list[dict[str, Any]]   # [{"name": ..., "args": {...}}, ...]
-    raw: dict[str, Any]                # provider-specific raw response (for audit)
+    tool_calls: list[dict[str, Any]]  # [{"name": ..., "args": {...}}, ...]
+    raw: dict[str, Any]  # provider-specific raw response (for audit)
 
 
 class LLMUnavailable(RuntimeError):
@@ -41,6 +41,7 @@ class LLMUnavailable(RuntimeError):
 # ─────────────────────────────────────────────────────────────────────────────
 # Provider-specific endpoints + request bodies
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def _provider_config() -> tuple[str, str, dict[str, str]]:
     """Return (base_url, model, extra_headers) for the configured provider."""
@@ -70,6 +71,7 @@ def _provider_config() -> tuple[str, str, dict[str, str]]:
 # ─────────────────────────────────────────────────────────────────────────────
 # Public API
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def is_configured() -> bool:
     """True if the chatbot has an API key it can use right now."""
@@ -200,33 +202,42 @@ def _mock_response(messages: list[dict[str, str]], tools: list | None) -> LLMRes
         # Format the most useful fields per metric
         if "unique_tracked_now" in result:
             return LLMResponse(
-                text=(f"Right now there are {result.get('unique_tracked_now', 0)} people "
-                      f"in the shop ({result.get('identified_now', 0)} identified, "
-                      f"{result.get('unknown_now', 0)} pending). "
-                      f"{result.get('distinct_customers_today', 0)} distinct customers today so far."),
-                tool_calls=[], raw={"mock": True},
+                text=(
+                    f"Right now there are {result.get('unique_tracked_now', 0)} people "
+                    f"in the shop ({result.get('identified_now', 0)} identified, "
+                    f"{result.get('unknown_now', 0)} pending). "
+                    f"{result.get('distinct_customers_today', 0)} distinct customers today so far."
+                ),
+                tool_calls=[],
+                raw={"mock": True},
             )
         if "buckets" in result and isinstance(result["buckets"], list):
             total = sum(b.get("visitors", 0) for b in result["buckets"])
             return LLMResponse(
                 text=f"Mock summary: {total} visitors across {len(result['buckets'])} hourly buckets.",
-                tool_calls=[], raw={"mock": True},
+                tool_calls=[],
+                raw={"mock": True},
             )
         if "retention_rate" in result:
             return LLMResponse(
-                text=(f"Mock summary: {result.get('unique_customers', 0)} unique customers, "
-                      f"{result.get('return_visitors', 0)} returned "
-                      f"({result.get('retention_rate', 0):.0%} retention)."),
-                tool_calls=[], raw={"mock": True},
+                text=(
+                    f"Mock summary: {result.get('unique_customers', 0)} unique customers, "
+                    f"{result.get('return_visitors', 0)} returned "
+                    f"({result.get('retention_rate', 0):.0%} retention)."
+                ),
+                tool_calls=[],
+                raw={"mock": True},
             )
         if "error" in result:
             return LLMResponse(
                 text=f"Mock summary: the tool returned an error — {result['error']}",
-                tool_calls=[], raw={"mock": True},
+                tool_calls=[],
+                raw={"mock": True},
             )
         return LLMResponse(
             text="Mock summary: tool result received (see dashboard for details).",
-            tool_calls=[], raw={"mock": True},
+            tool_calls=[],
+            raw={"mock": True},
         )
 
     # ── Turn 1: look at the user's question ──
@@ -242,13 +253,17 @@ def _mock_response(messages: list[dict[str, str]], tools: list | None) -> LLMRes
         if "now" in last_user or "in store" in last_user or "live" in last_user:
             return LLMResponse(
                 text="",
-                tool_calls=[{"name": "get_metric", "args": {"metric": "live_state"}, "id": "mock-1"}],
+                tool_calls=[
+                    {"name": "get_metric", "args": {"metric": "live_state"}, "id": "mock-1"}
+                ],
                 raw={"mock": True},
             )
         if "today" in last_user or "footfall" in last_user:
             return LLMResponse(
                 text="",
-                tool_calls=[{"name": "get_metric", "args": {"metric": "today_footfall"}, "id": "mock-1"}],
+                tool_calls=[
+                    {"name": "get_metric", "args": {"metric": "today_footfall"}, "id": "mock-1"}
+                ],
                 raw={"mock": True},
             )
         if "loyal" in last_user or "retention" in last_user or "return" in last_user:

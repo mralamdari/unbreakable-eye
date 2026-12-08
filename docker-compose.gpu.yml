@@ -1,21 +1,11 @@
-# docker-compose.gpu.yml
-# Overlay for NVIDIA GPU support.
-# Usage: docker-compose -f docker-compose.yml -f docker-compose.gpu.yml up
-#
-# Requires: nvidia-container-toolkit installed on the host
-# Install: https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html
-
 services:
   fastapi:
-    build:
-      context: .
-      dockerfile: Dockerfile.gpu
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              count: all
               capabilities: [gpu]
-    environment:
-      - DEVICE=cuda

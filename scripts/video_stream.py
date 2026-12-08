@@ -17,6 +17,7 @@ USAGE
   # RTSP (requires ffmpeg + MediaMTX running, see README in chat)
   python video_stream.py --video cam.mp4 --mode rtsp --name cam1
 """
+
 import argparse
 import shutil
 import socket
@@ -62,16 +63,10 @@ def run_mjpeg(video_path: str, host: str, port: int, width: int | None, quality:
                 if width:
                     h = int(frame.shape[0] * width / frame.shape[1])
                     frame = cv2.resize(frame, (width, h))
-                ok, buf = cv2.imencode(
-                    ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality]
-                )
+                ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
                 if not ok:
                     continue
-                yield (
-                    b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
-                    + buf.tobytes()
-                    + b"\r\n"
-                )
+                yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + buf.tobytes() + b"\r\n")
                 # keep real-time speed
                 time.sleep(max(0, delay - (time.time() - start)))
         finally:
@@ -79,9 +74,7 @@ def run_mjpeg(video_path: str, host: str, port: int, width: int | None, quality:
 
     @app.route("/video")
     def video():
-        return Response(
-            frames(), mimetype="multipart/x-mixed-replace; boundary=frame"
-        )
+        return Response(frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
     @app.route("/")
     def index():
@@ -103,16 +96,24 @@ def run_rtsp(video_path: str, name: str, rtsp_port: int, host: str):
     target = f"rtsp://127.0.0.1:{rtsp_port}/{name}"
     cmd = [
         "ffmpeg",
-        "-re",                    # read at native frame rate (real-time)
-        "-stream_loop", "-1",     # loop forever
-        "-i", video_path,
-        "-an",                    # drop audio (most CCTV tests don't need it)
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-tune", "zerolatency",
-        "-pix_fmt", "yuv420p",
-        "-f", "rtsp",
-        "-rtsp_transport", "tcp",
+        "-re",  # read at native frame rate (real-time)
+        "-stream_loop",
+        "-1",  # loop forever
+        "-i",
+        video_path,
+        "-an",  # drop audio (most CCTV tests don't need it)
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-tune",
+        "zerolatency",
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "rtsp",
+        "-rtsp_transport",
+        "tcp",
         target,
     ]
 
@@ -122,7 +123,7 @@ def run_rtsp(video_path: str, name: str, rtsp_port: int, host: str):
     print("(MediaMTX must be running. Ctrl+C to stop.)\n")
 
     while True:  # auto-restart if the server wasn't up yet
-        proc = subprocess.run(cmd)
+        proc = subprocess.run(cmd, check=False)
         if proc.returncode in (130, -2):
             break
         print("ffmpeg exited, retrying in 3s (is MediaMTX running?)...")

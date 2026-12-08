@@ -1,14 +1,14 @@
-import os
-import cv2
 import functools
+import os
+
+import cv2
 import numpy as np
 from loguru import logger
 from PIL import Image, ImageDraw, ImageFont
 
 # Amber — extended-dwell flag, deliberately not alarming red.
 LOITER_COLOR_HEX = "#FFB627"
-UNIDENTIFIED_COLOR_HEX = "#9E9E9E"   # neutral gray — tracker with no customer yet
-
+UNIDENTIFIED_COLOR_HEX = "#9E9E9E"  # neutral gray — tracker with no customer yet
 
 
 def _pill(draw, xy, radius, fill):
@@ -22,6 +22,7 @@ def _pill(draw, xy, radius, fill):
 # bitmap font and log a warning instead of crashing the pipeline.
 FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "fonts")
 FONT_PATH = os.path.join(FONT_DIR, "Inter-SemiBold.ttf")
+
 
 @functools.lru_cache(maxsize=8)
 def _load_font(path: str, size: int):
@@ -71,11 +72,13 @@ def draw_hud(frame_bgr, cam_label, in_store_count, alert_count):
     dot_cy = y0 + pill_h // 2
     draw.ellipse(
         [dot_cx - dot_r, dot_cy - dot_r, dot_cx + dot_r, dot_cy + dot_r],
-        fill=(52, 199, 89, 255),   # green
+        fill=(52, 199, 89, 255),  # green
     )
     draw.text(
         (dot_cx + dot_r + pad_x * 0.6, y0 + pill_h // 2 - text_h // 2 - tb[1]),
-        left_text, font=font, fill=(255, 255, 255, 255),
+        left_text,
+        font=font,
+        fill=(255, 255, 255, 255),
     )
 
     # ── Right pill: live in-store count ──
@@ -91,14 +94,14 @@ def draw_hud(frame_bgr, cam_label, in_store_count, alert_count):
     _pill(draw, [rx0, ry0, rx1, ry1], radius=pill_h2 // 2, fill=(18, 18, 22, 150))
     draw.text(
         (rx0 + pad_x, ry0 + pill_h2 // 2 - text_h2 // 2 - tb2[1]),
-        right_text, font=font, fill=(255, 255, 255, 255),
+        right_text,
+        font=font,
+        fill=(255, 255, 255, 255),
     )
 
     # ── Optional alert pill, directly under the count pill ──
     if alert_count > 0:
-        alert_text = (
-            f"{alert_count} EXTENDED DWELL" if alert_count != 1 else "EXTENDED DWELL"
-        )
+        alert_text = f"{alert_count} EXTENDED DWELL" if alert_count != 1 else "EXTENDED DWELL"
         tb3 = draw.textbbox((0, 0), alert_text, font=font)
         text_w3, text_h3 = tb3[2] - tb3[0], tb3[3] - tb3[1]
         pill_w3 = pad_x * 2 + text_w3
@@ -107,11 +110,13 @@ def draw_hud(frame_bgr, cam_label, in_store_count, alert_count):
         ax0 = ax1 - pill_w3
         ay0 = ry1 + int(pad_y * 0.7)
         ay1 = ay0 + pill_h3
-        r, g, b = tuple(int(LOITER_COLOR_HEX.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+        r, g, b = tuple(int(LOITER_COLOR_HEX.lstrip("#")[i : i + 2], 16) for i in (0, 2, 4))
         _pill(draw, [ax0, ay0, ax1, ay1], radius=pill_h3 // 2, fill=(r, g, b, 210))
         draw.text(
             (ax0 + pad_x, ay0 + pill_h3 // 2 - text_h3 // 2 - tb3[1]),
-            alert_text, font=font, fill=(20, 20, 20, 255),
+            alert_text,
+            font=font,
+            fill=(20, 20, 20, 255),
         )
 
     composed = Image.alpha_composite(pil_img, overlay).convert("RGB")

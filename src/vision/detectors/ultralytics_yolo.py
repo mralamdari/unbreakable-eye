@@ -7,8 +7,8 @@ import numpy as np
 import supervision as sv
 from loguru import logger
 
+from src.core.exceptions import InferenceError, ModelLoadError
 from src.vision.base import BaseDetector
-from src.core.exceptions import ModelLoadError, InferenceError
 
 try:
     from ultralytics import YOLO
@@ -48,7 +48,7 @@ class UltralyticsDetector(BaseDetector):
             logger.error(f"Failed to load YOLO model: {e}")
             raise ModelLoadError(
                 f"Failed to load YOLO model from {model_path}",
-                context={"path": model_path, "error": str(e)}
+                context={"path": model_path, "error": str(e)},
             ) from e
 
     def predict(self, frame: np.ndarray) -> sv.Detections:
@@ -66,10 +66,7 @@ class UltralyticsDetector(BaseDetector):
         """
         try:
             results = self.model(
-                frame,
-                conf=self.confidence_threshold,
-                verbose=False,
-                device=self.device
+                frame, conf=self.confidence_threshold, verbose=False, device=self.device
             )
 
             detections = sv.Detections.from_ultralytics(results)
@@ -79,8 +76,7 @@ class UltralyticsDetector(BaseDetector):
         except Exception as e:
             logger.error(f"YOLO inference failed: {e}")
             raise InferenceError(
-                "YOLO inference failed",
-                context={"frame_shape": frame.shape, "error": str(e)}
+                "YOLO inference failed", context={"frame_shape": frame.shape, "error": str(e)}
             ) from e
 
     def predict_batch(self, frames: list[np.ndarray]) -> list[sv.Detections]:
@@ -98,20 +94,18 @@ class UltralyticsDetector(BaseDetector):
         """
         try:
             results = self.model(
-                frames,
-                conf=self.confidence_threshold,
-                verbose=False,
-                device=self.device
+                frames, conf=self.confidence_threshold, verbose=False, device=self.device
             )
-            
+
             detections_list = [sv.Detections.from_ultralytics(r) for r in results]
-            logger.debug(f"YOLO batch inference: {len(frames)} frames, "
-                        f"{sum(len(d) for d in detections_list)} total detections")
+            logger.debug(
+                f"YOLO batch inference: {len(frames)} frames, "
+                f"{sum(len(d) for d in detections_list)} total detections"
+            )
             return detections_list
 
         except Exception as e:
             logger.error(f"YOLO batch inference failed: {e}")
             raise InferenceError(
-                "YOLO batch inference failed",
-                context={"num_frames": len(frames), "error": str(e)}
+                "YOLO batch inference failed", context={"num_frames": len(frames), "error": str(e)}
             ) from e

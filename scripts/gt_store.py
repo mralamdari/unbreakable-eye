@@ -27,10 +27,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import contextmanager
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Iterator, Optional
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS images (
@@ -75,9 +74,10 @@ CREATE INDEX IF NOT EXISTS idx_images_video_frame ON images(video_path, frame_nu
 @dataclass
 class DetectionRecord:
     """One detection, already computed and ready to insert."""
+
     category_id: int
     bbox_xyxy: tuple  # (x1, y1, x2, y2) in pixel coords
-    score: Optional[float] = None
+    score: float | None = None
     extra: dict = field(default_factory=dict)
 
 
@@ -104,7 +104,7 @@ class GroundTruthStore:
     # writes
     # ------------------------------------------------------------------ #
 
-    def get_existing_image_id(self, video_path: str, frame_num: int) -> Optional[int]:
+    def get_existing_image_id(self, video_path: str, frame_num: int) -> int | None:
         row = self.conn.execute(
             "SELECT id FROM images WHERE video_path = ? AND frame_num = ?",
             (video_path, frame_num),
@@ -139,27 +139,33 @@ class GroundTruthStore:
             (category_id, name),
         )
 
-    def insert_annotations(self, image_id: int, image_w: int, image_h: int,
-                            detections: Iterable[DetectionRecord]) -> None:
+    def insert_annotations(
+        self, image_id: int, image_w: int, image_h: int, detections: Iterable[DetectionRecord]
+    ) -> None:
         rows = []
         for det in detections:
             x1, y1, x2, y2 = det.bbox_xyxy
             w, h = x2 - x1, y2 - y1
             area = max(w, 0) * max(h, 0)
             cx, cy = x1 + w / 2, y1 + h / 2
-            rows.append((
-                image_id,
-                det.category_id,
-                float(x1), float(y1), float(w), float(h),
-                float(area),
-                float(det.score) if det.score is not None else None,
-                float(w / h) if h else None,
-                float(cx / image_w) if image_w else None,
-                float(cy / image_h) if image_h else None,
-                float(w / image_w) if image_w else None,
-                float(h / image_h) if image_h else None,
-                json.dumps(det.extra) if det.extra else None,
-            ))
+            rows.append(
+                (
+                    image_id,
+                    det.category_id,
+                    float(x1),
+                    float(y1),
+                    float(w),
+                    float(h),
+                    float(area),
+                    float(det.score) if det.score is not None else None,
+                    float(w / h) if h else None,
+                    float(cx / image_w) if image_w else None,
+                    float(cy / image_h) if image_h else None,
+                    float(w / image_w) if image_w else None,
+                    float(h / image_h) if image_h else None,
+                    json.dumps(det.extra) if det.extra else None,
+                )
+            )
         self.conn.executemany(
             """INSERT INTO annotations
                (image_id, category_id, bbox_x, bbox_y, bbox_w, bbox_h, area, score,
@@ -189,7 +195,7 @@ class GroundTruthStore:
         ).fetchone()
         if row is None:
             return []
-        image_id, width, height = row
+        image_id, _width, _height = row
         ann_rows = self.conn.execute(
             """SELECT category_id, bbox_x, bbox_y, bbox_w, bbox_h, area, score,
                       aspect_ratio, norm_cx, norm_cy, norm_w, norm_h, extra_json
@@ -198,16 +204,21 @@ class GroundTruthStore:
         ).fetchall()
         results = []
         for r in ann_rows:
-            results.append({
-                "category_id": r[0],
-                "bbox_xyxy": (r[1], r[2], r[1] + r[3], r[2] + r[4]),
-                "bbox_xywh": (r[1], r[2], r[3], r[4]),
-                "area": r[5],
-                "score": r[6],
-                "aspect_ratio": r[7],
-                "norm_cx": r[8], "norm_cy": r[9], "norm_w": r[10], "norm_h": r[11],
-                "extra": json.loads(r[12]) if r[12] else {},
-            })
+            results.append(
+                {
+                    "category_id": r[0],
+                    "bbox_xyxy": (r[1], r[2], r[1] + r[3], r[2] + r[4]),
+                    "bbox_xywh": (r[1], r[2], r[3], r[4]),
+                    "area": r[5],
+                    "score": r[6],
+                    "aspect_ratio": r[7],
+                    "norm_cx": r[8],
+                    "norm_cy": r[9],
+                    "norm_w": r[10],
+                    "norm_h": r[11],
+                    "extra": json.loads(r[12]) if r[12] else {},
+                }
+            )
         return results
 
     # ------------------------------------------------------------------ #
@@ -219,7 +230,9 @@ class GroundTruthStore:
         `score` is kept per-annotation (non-standard for GT, standard for
         detection *results* files) since this is a pseudo-label set, not
         hand-labeled truth — keeping it lets you threshold-filter later."""
-        img_query = "SELECT id, video_path, frame_num, timestamp_sec, width, height, file_name FROM images"
+        img_query = (
+            "SELECT id, video_path, frame_num, timestamp_sec, width, height, file_name FROM images"
+        )
         params = ()
         if video_path:
             img_query += " WHERE video_path = ?"
@@ -230,30 +243,34 @@ class GroundTruthStore:
         cats = self.conn.execute("SELECT id, name FROM categories").fetchall()
         coco["categories"] = [{"id": c[0], "name": c[1]} for c in cats]
 
-        for (img_id, vpath, frame_num, ts, w, h, fname) in images:
-            coco["images"].append({
-                "id": img_id,
-                "video_path": vpath,
-                "frame_num": frame_num,
-                "timestamp_sec": ts,
-                "width": w,
-                "height": h,
-                "file_name": fname or f"frame_{frame_num:08d}.jpg",
-            })
+        for img_id, vpath, frame_num, ts, w, h, fname in images:
+            coco["images"].append(
+                {
+                    "id": img_id,
+                    "video_path": vpath,
+                    "frame_num": frame_num,
+                    "timestamp_sec": ts,
+                    "width": w,
+                    "height": h,
+                    "file_name": fname or f"frame_{frame_num:08d}.jpg",
+                }
+            )
             ann_rows = self.conn.execute(
                 """SELECT id, category_id, bbox_x, bbox_y, bbox_w, bbox_h, area, score
                    FROM annotations WHERE image_id = ?""",
                 (img_id,),
             ).fetchall()
             for a in ann_rows:
-                coco["annotations"].append({
-                    "id": a[0],
-                    "image_id": img_id,
-                    "category_id": a[1],
-                    "bbox": [a[2], a[3], a[4], a[5]],
-                    "area": a[6],
-                    "score": a[7],
-                    "iscrowd": 0,
-                })
+                coco["annotations"].append(
+                    {
+                        "id": a[0],
+                        "image_id": img_id,
+                        "category_id": a[1],
+                        "bbox": [a[2], a[3], a[4], a[5]],
+                        "area": a[6],
+                        "score": a[7],
+                        "iscrowd": 0,
+                    }
+                )
 
         Path(out_path).write_text(json.dumps(coco, indent=2))

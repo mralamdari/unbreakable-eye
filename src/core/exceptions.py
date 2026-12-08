@@ -22,54 +22,43 @@ class VisionError(RuntimeError):
 
 class ModelLoadError(VisionError):
     """Raised when a model file cannot be loaded, is missing, or is corrupted."""
-    pass
 
 
 class ModelResolutionError(VisionError):
     """Raised when a model path cannot be resolved from MODEL_ID/MODEL_ARCH settings."""
-    pass
 
 
 class ModelDownloadError(VisionError):
     """Raised when a model download (GitHub, HuggingFace, Ultralytics) fails."""
-    pass
 
 
 class ModelConfigError(VisionError):
     """Raised when model configuration is invalid or incomplete."""
-    pass
 
 
 class PreprocessError(VisionError):
     """Raised when image preprocessing fails."""
-    pass
 
 
 class InferenceError(VisionError):
     """Raised when model inference fails."""
-    pass
 
 
 class PostprocessError(VisionError):
     """Raised when output postprocessing fails."""
-    pass
 
 
 class StreamError(VisionError):
     """Raised when RTSP stream cannot be opened or read."""
-    pass
 
 
 class SharedMemoryError(VisionError):
     """Raised when shared memory allocation or access fails."""
-    pass
 
 
 class DatabaseError(VisionError):
     """Raised when database operations fail."""
-    pass
 
 
 class ReIDError(VisionError):
     """Raised when Re-ID matching produces invalid results."""
-    pass

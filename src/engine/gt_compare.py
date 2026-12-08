@@ -90,8 +90,7 @@ def compare_frame_to_gt(
         embedder_worker patch — this is native/display resolution, not
         inference resolution).
     """
-    gt_boxes = [b for b in gt_by_frame.get(frame_num, [])
-                if (b[4] is None or b[4] >= min_gt_score)]
+    gt_boxes = [b for b in gt_by_frame.get(frame_num, []) if (b[4] is None or b[4] >= min_gt_score)]
     pred_boxes = list(pred_xyxy_native) if pred_xyxy_native is not None else []
 
     matched_gt, matched_pred = set(), set()
@@ -114,19 +113,24 @@ def compare_frame_to_gt(
         "pred_count": len(pred_boxes),
         "matched": len(matched_gt),
         "missed_by_pipeline": [gt_boxes[gi] for gi in range(len(gt_boxes)) if gi not in matched_gt],
-        "extra_by_pipeline": [pred_boxes[pi] for pi in range(len(pred_boxes)) if pi not in matched_pred],
+        "extra_by_pipeline": [
+            pred_boxes[pi] for pi in range(len(pred_boxes)) if pi not in matched_pred
+        ],
     }
-    
+
+
 class NumpyEncoder(json.JSONEncoder):
     def default(self, obj):
         if isinstance(obj, np.ndarray):
             return obj.tolist()
         return super().default(obj)
-        
+
+
 def convert_to_serializable(obj):
     if isinstance(obj, np.ndarray):
         return obj.tolist()
     raise TypeError(f"Object of type {type(obj)} not serializable")
+
 
 class MismatchLogger:
     """One JSONL file per camera (path includes cam_id), flushed every
@@ -141,7 +145,9 @@ class MismatchLogger:
     def log(self, cam_id, result: dict) -> None:
         if not result["missed_by_pipeline"]:
             return
-        self._fh.write(json.dumps({"cam_id": cam_id, **result}, default=convert_to_serializable) + "\n")
+        self._fh.write(
+            json.dumps({"cam_id": cam_id, **result}, default=convert_to_serializable) + "\n"
+        )
 
         self._fh.flush()
         logger.warning(

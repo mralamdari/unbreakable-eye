@@ -13,11 +13,7 @@ All detector implementations follow a common interface (`BaseDetector`) with con
 - **Cons**: Heavy dependencies, slower on CPU, requires GPU for best performance
 - **Use case**: Local testing, high-accuracy requirements
 ```python
-detector = UltralyticsDetector(
-    model_path="models/yolov8n.pt",
-    conf_thresh=0.45,
-    device="cuda"
-)
+detector = UltralyticsDetector(model_path="models/yolov8n.pt", conf_thresh=0.45, device="cuda")
 ```
 
 ### 2. UltralyticsONNXDetector (ONNX Runtime)
@@ -27,10 +23,7 @@ detector = UltralyticsDetector(
 - **Use case**: Production edge devices, 24/7 monitoring
 ```python
 detector = UltralyticsONNXDetector(
-    model_path="models/yolov8n.onnx",
-    conf_thresh=0.45,
-    iou_thres=0.45,
-    device="cpu"
+    model_path="models/yolov8n.onnx", conf_thresh=0.45, iou_thres=0.45, device="cpu"
 )
 ```
 
@@ -40,11 +33,7 @@ detector = UltralyticsONNXDetector(
 - **Cons**: Requires YOLOX-specific models, less common than YOLO
 - **Use case**: When you've trained YOLOX models, edge devices
 ```python
-detector = YOLOXDetector(
-    model_path="models/yolox.onnx",
-    conf_thresh=0.45,
-    nms_thresh=0.45
-)
+detector = YOLOXDetector(model_path="models/yolox.onnx", conf_thresh=0.45, nms_thresh=0.45)
 ```
 
 ### 4. HFTransformerDetector (ONNX Runtime)
@@ -53,11 +42,7 @@ detector = YOLOXDetector(
 - **Cons**: Slower inference, larger models, more memory
 - **Use case**: When accuracy > speed, small object detection
 ```python
-detector = HFTransformerDetector(
-    model_path="models/rtdetr.onnx",
-    conf_thresh=0.45,
-    device="cpu"
-)
+detector = HFTransformerDetector(model_path="models/rtdetr.onnx", conf_thresh=0.45, device="cpu")
 ```
 
 ### 5. OpenVinoDetector (Intel OpenVINO)
@@ -66,11 +51,7 @@ detector = HFTransformerDetector(
 - **Cons**: Intel-specific, less portable, different optimization pipeline
 - **Use case**: Enterprise Intel deployments, data center inference
 ```python
-detector = OpenVinoDetector(
-    model_path="models/detector.xml",
-    conf_thresh=0.45,
-    device="CPU"
-)
+detector = OpenVinoDetector(model_path="models/detector.xml", conf_thresh=0.45, device="CPU")
 ```
 
 ## Performance Benchmarks (Indicative)

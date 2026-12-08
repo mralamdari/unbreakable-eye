@@ -1,4 +1,3 @@
-
 """
 Shared preprocessing and inference utilities for all vision detectors.
 
@@ -16,11 +15,11 @@ What does NOT belong here:
 """
 
 import os
+
 import cv2
 import numpy as np
 import onnxruntime as ort
 from loguru import logger
-from typing import Optional, Tuple
 
 from src.core.exceptions import ModelLoadError, PreprocessError
 
@@ -33,13 +32,14 @@ os.environ.setdefault("KMP_BLOCKTIME", "0")
 
 # ── Re-ID normalization constants (kept here until reid_preprocessing.py exists)
 _REID_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-_REID_STD  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+_REID_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 _MIN_BBOX_DIM = 64
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # ONNX Session
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def create_session(model_path: str, num_threads: int = 2) -> ort.InferenceSession:
     """
@@ -65,16 +65,15 @@ def create_session(model_path: str, num_threads: int = 2) -> ort.InferenceSessio
     try:
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        opts.enable_mem_pattern       = True
-        opts.enable_cpu_mem_arena     = True
-        opts.intra_op_num_threads     = num_threads
-        opts.inter_op_num_threads     = 2
-        opts.execution_mode           = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.enable_mem_pattern = True
+        opts.enable_cpu_mem_arena = True
+        opts.intra_op_num_threads = num_threads
+        opts.inter_op_num_threads = 2
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
 
         available = ort.get_available_providers()
-        providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider")
-                     if p in available]
+        providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in available]
         session = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
         logger.info(f"ONNX session created | model={model_path} | providers={providers}")
         return session
@@ -92,12 +91,13 @@ def create_session(model_path: str, num_threads: int = 2) -> ort.InferenceSessio
 # Image Resizing / Padding
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def letterbox(
     img: np.ndarray,
     target_h: int,
     target_w: int,
     pad_value: int = 114,
-) -> Tuple[np.ndarray, Tuple[int, int]]:
+) -> tuple[np.ndarray, tuple[int, int]]:
     """
     Resize *img* preserving aspect ratio then pad to (target_h, target_w).
 
@@ -123,11 +123,15 @@ def letterbox(
 
     dh = (target_h - new_h) / 2
     dw = (target_w - new_w) / 2
-    top,    bottom = round(dh - 0.1), round(dh + 0.1)
-    left,   right  = round(dw - 0.1), round(dw + 0.1)
+    top, bottom = round(dh - 0.1), round(dh + 0.1)
+    left, right = round(dw - 0.1), round(dw + 0.1)
 
     img = cv2.copyMakeBorder(
-        img, top, bottom, left, right,
+        img,
+        top,
+        bottom,
+        left,
+        right,
         cv2.BORDER_CONSTANT,
         value=(pad_value, pad_value, pad_value),
     )
@@ -160,6 +164,7 @@ def plain_resize(
 # Normalization
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def normalize_imagenet(img: np.ndarray) -> np.ndarray:
     """
     Scale [0,255] → [0,1] then subtract ImageNet mean and divide by std.
@@ -175,7 +180,7 @@ def normalize_imagenet(img: np.ndarray) -> np.ndarray:
     if img.dtype == np.uint8:
         img = img.astype(np.float32) / 255.0
     mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-    std  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
     return (img - mean) / std
 
 
@@ -198,6 +203,7 @@ def normalize_simple(img: np.ndarray) -> np.ndarray:
 # Format Conversions
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def to_chw_float32(img: np.ndarray, normalize: bool = True) -> np.ndarray:
     """
     Convert HWC uint8 image to CHW float32 for ONNX inference.
@@ -209,8 +215,11 @@ def to_chw_float32(img: np.ndarray, normalize: bool = True) -> np.ndarray:
     Returns:
         (3, H, W) float32 contiguous array.
     """
-    arr = img.astype(np.float32) / 255.0 if (normalize and img.dtype == np.uint8) \
-          else img.astype(np.float32)
+    arr = (
+        img.astype(np.float32) / 255.0
+        if (normalize and img.dtype == np.uint8)
+        else img.astype(np.float32)
+    )
     return np.ascontiguousarray(arr.transpose(2, 0, 1))
 
 
@@ -253,12 +262,13 @@ def xyxy_to_cxcywh(boxes: np.ndarray) -> np.ndarray:
 # Bounding Box Geometry
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def scale_boxes(
     boxes: np.ndarray,
     scale_x: float,
     scale_y: float,
-    clip_h: Optional[int] = None,
-    clip_w: Optional[int] = None,
+    clip_h: int | None = None,
+    clip_w: int | None = None,
 ) -> np.ndarray:
     """
     Scale (x1,y1,x2,y2) boxes and optionally clip to image boundaries.
@@ -274,8 +284,8 @@ def scale_boxes(
         (N, 4) float32 scaled and clipped boxes.
     """
     out = boxes.copy()
-    out[:, 0::2] *= scale_x   # x1, x2
-    out[:, 1::2] *= scale_y   # y1, y2
+    out[:, 0::2] *= scale_x  # x1, x2
+    out[:, 1::2] *= scale_y  # y1, y2
     if clip_h is not None and clip_w is not None:
         out[:, 0] = np.clip(out[:, 0], 0, clip_w)
         out[:, 1] = np.clip(out[:, 1], 0, clip_h)
@@ -303,16 +313,17 @@ def remove_letterbox_padding(
         (N, 4) boxes in original image pixel space.
     """
     out = boxes.copy()
-    out[:, 0] = (out[:, 0] - left_pad) / scale   # x1
-    out[:, 1] = (out[:, 1] - top_pad)  / scale   # y1
-    out[:, 2] = (out[:, 2] - left_pad) / scale   # x2
-    out[:, 3] = (out[:, 3] - top_pad)  / scale   # y2
+    out[:, 0] = (out[:, 0] - left_pad) / scale  # x1
+    out[:, 1] = (out[:, 1] - top_pad) / scale  # y1
+    out[:, 2] = (out[:, 2] - left_pad) / scale  # x2
+    out[:, 3] = (out[:, 3] - top_pad) / scale  # y2
     return out
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # NMS
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def nms_numpy(
     boxes: np.ndarray,
@@ -336,9 +347,9 @@ def nms_numpy(
         return np.array([], dtype=int)
 
     x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-    areas  = (x2 - x1 + 1) * (y2 - y1 + 1)
-    order  = scores.argsort()[::-1]
-    keep   = []
+    areas = (x2 - x1 + 1) * (y2 - y1 + 1)
+    order = scores.argsort()[::-1]
+    keep = []
 
     while order.size > 0:
         i = order[0]
@@ -348,7 +359,7 @@ def nms_numpy(
         xx2 = np.minimum(x2[i], x2[order[1:]])
         yy2 = np.minimum(y2[i], y2[order[1:]])
         inter = np.maximum(0.0, xx2 - xx1 + 1) * np.maximum(0.0, yy2 - yy1 + 1)
-        iou   = inter / (areas[i] + areas[order[1:]] - inter + 1e-6)
+        iou = inter / (areas[i] + areas[order[1:]] - inter + 1e-6)
         order = order[1:][iou <= iou_threshold]
 
     return np.array(keep, dtype=int)
@@ -373,6 +384,7 @@ def apply_nms_supervision(
         (K,) int array of kept indices.
     """
     import supervision as sv
+
     nms_input = np.concatenate([boxes, scores[:, np.newaxis]], axis=1).astype(np.float32)
     return sv.box_non_max_suppression(nms_input, iou_threshold)
 
@@ -405,12 +417,13 @@ def apply_nms_opencv(
 # TODO: move to src/vision/reid_preprocessing.py once that module is created
 # ─────────────────────────────────────────────────────────────────────────────
 
+
 def preprocess_crop(
     frame: np.ndarray,
-    bbox: Tuple[float, float, float, float],
-    model_input_size: Tuple[int, int],
+    bbox: tuple[float, float, float, float],
+    model_input_size: tuple[int, int],
     torso_ratio: float = 1.0,
-) -> Tuple[np.ndarray, Tuple[int, int, int, int], Tuple[float, float], int, int, bool]:
+) -> tuple[np.ndarray, tuple[int, int, int, int], tuple[float, float], int, int, bool]:
     """
     Crop a detection box from a frame and prepare it for the Re-ID model (OSNet).
 
@@ -434,12 +447,12 @@ def preprocess_crop(
         PreprocessError: If the resize or normalization step fails.
     """
     x1, y1, x2, y2 = map(int, bbox)
-    bbox_w      = x2 - x1
-    bbox_h      = y2 - y1
+    bbox_w = x2 - x1
+    bbox_h = y2 - y1
     center_point = ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
 
     crop_y2 = int(y1 + bbox_h * torso_ratio)
-    crop    = frame[y1:crop_y2, x1:x2]
+    crop = frame[y1:crop_y2, x1:x2]
 
     flag = (bbox_w < _MIN_BBOX_DIM) or (bbox_h < _MIN_BBOX_DIM) or (crop.size == 0)
     if flag:
@@ -447,9 +460,7 @@ def preprocess_crop(
             f"Re-ID crop skipped | bbox=({x1},{y1},{x2},{y2}) "
             f"size={bbox_w}x{bbox_h} empty={crop.size == 0}"
         )
-        placeholder = np.zeros(
-            (3, model_input_size[0], model_input_size[1]), dtype=np.float32
-        )
+        placeholder = np.zeros((3, model_input_size[0], model_input_size[1]), dtype=np.float32)
         return placeholder, (x1, y1, x2, y2), center_point, bbox_w, bbox_h, flag
 
     try:
@@ -459,7 +470,7 @@ def preprocess_crop(
         # resize to fit inside the target rectangle while keeping the
         # original aspect ratio, then pad with zeros (black) to fill.
         target_h, target_w = model_input_size
-        target_ratio = target_w / target_h   # e.g. 128/256 = 0.5
+        target_ratio = target_w / target_h  # e.g. 128/256 = 0.5
         crop_h, crop_w = crop.shape[:2]
         crop_ratio = crop_w / crop_h
 
@@ -478,14 +489,14 @@ def preprocess_crop(
         canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
         y_off = (target_h - new_h) // 2
         x_off = (target_w - new_w) // 2
-        canvas[y_off:y_off + new_h, x_off:x_off + new_w] = resized
+        canvas[y_off : y_off + new_h, x_off : x_off + new_w] = resized
 
         # OpenCV reads BGR; TorchReID OSNet was trained on RGB.
         # Without this flip the color channels are swapped and every
         # embedding is silently wrong → Re-ID cannot match.
         rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB)
         normalized = (rgb.astype(np.float32) / 255.0 - _REID_MEAN) / _REID_STD
-        tensor     = np.ascontiguousarray(normalized.transpose(2, 0, 1))
+        tensor = np.ascontiguousarray(normalized.transpose(2, 0, 1))
         return tensor, (x1, y1, x2, y2), center_point, bbox_w, bbox_h, flag
 
     except Exception as e:
@@ -493,6 +504,3 @@ def preprocess_crop(
             "Re-ID crop preprocessing failed",
             context={"bbox": bbox, "crop_shape": crop.shape, "error": str(e)},
         ) from e
-
-
-

@@ -14,8 +14,8 @@ import numpy as np
 import supervision as sv
 from loguru import logger
 
+from src.core.exceptions import InferenceError, ModelLoadError, PostprocessError, PreprocessError
 from src.vision.base import BaseDetector
-from src.core.exceptions import ModelLoadError, InferenceError, PreprocessError, PostprocessError
 
 try:
     import openvino as ov
@@ -47,19 +47,17 @@ class OpenVinoDetector(BaseDetector):
                 context={"model_path": model_path},
             )
         self.confidence_threshold = conf_thresh
-        self.device               = device.upper()
+        self.device = device.upper()
 
         try:
-            logger.info(
-                f"Loading OpenVINO model | path={model_path} | device={self.device}"
-            )
+            logger.info(f"Loading OpenVINO model | path={model_path} | device={self.device}")
             core = ov.Core()
             logger.debug(f"Available OpenVINO devices: {core.available_devices}")
 
-            model               = core.read_model(model_path)
+            model = core.read_model(model_path)
             self.compiled_model = core.compile_model(model=model, device_name=self.device)
-            self.input_layer    = self.compiled_model.input(0)
-            self.output_layer   = self.compiled_model.output(0)
+            self.input_layer = self.compiled_model.input(0)
+            self.output_layer = self.compiled_model.output(0)
 
             # Input layout is [B, C, H, W]
             _, _, self.input_h, self.input_w = self.input_layer.shape
@@ -98,9 +96,8 @@ class OpenVinoDetector(BaseDetector):
             PreprocessError: If resizing fails.
         """
         try:
-            resized = cv2.resize(img, (self.input_w, self.input_h),
-                                 interpolation=cv2.INTER_LINEAR)
-            blob = resized.transpose(2, 0, 1)               # HWC → CHW
+            resized = cv2.resize(img, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
+            blob = resized.transpose(2, 0, 1)  # HWC → CHW
             blob = np.expand_dims(blob, axis=0).astype(np.float32)
             return np.ascontiguousarray(blob)
 
@@ -148,13 +145,13 @@ class OpenVinoDetector(BaseDetector):
                     continue
 
                 # Scale normalized coords to original image pixels
-                x1 = max(0,      int(x_min * orig_w))
-                y1 = max(0,      int(y_min * orig_h))
+                x1 = max(0, int(x_min * orig_w))
+                y1 = max(0, int(y_min * orig_h))
                 x2 = min(orig_w, int(x_max * orig_w))
                 y2 = min(orig_h, int(y_max * orig_h))
 
                 if x2 <= x1 or y2 <= y1:
-                    continue   # degenerate box — skip
+                    continue  # degenerate box — skip
 
                 boxes.append([x1, y1, x2, y2])
                 scores.append(float(conf))
@@ -162,8 +159,8 @@ class OpenVinoDetector(BaseDetector):
 
             # supervision requires correctly shaped arrays even when empty
             return sv.Detections(
-                xyxy=np.array(boxes,     dtype=np.float32).reshape(-1, 4),
-                confidence=np.array(scores,    dtype=np.float32),
+                xyxy=np.array(boxes, dtype=np.float32).reshape(-1, 4),
+                confidence=np.array(scores, dtype=np.float32),
                 class_id=np.array(class_ids, dtype=int),
             )
 
@@ -190,13 +187,12 @@ class OpenVinoDetector(BaseDetector):
         """
         try:
             orig_h, orig_w = frame.shape[:2]
-            blob           = self.preprocess(frame)
-            result         = self.compiled_model([blob])[self.output_layer]
-            detections     = self.postprocess(result, orig_h, orig_w)
+            blob = self.preprocess(frame)
+            result = self.compiled_model([blob])[self.output_layer]
+            detections = self.postprocess(result, orig_h, orig_w)
 
             logger.debug(
-                f"OpenVINO | detections={len(detections)} "
-                f"| conf>{self.confidence_threshold}"
+                f"OpenVINO | detections={len(detections)} | conf>{self.confidence_threshold}"
             )
             return detections
 

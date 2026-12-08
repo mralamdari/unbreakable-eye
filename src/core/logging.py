@@ -1,39 +1,44 @@
-import sys
 import logging
+import sys
 from pathlib import Path
-from loguru import logger
-from src.core.config import settings
 from types import FrameType
+
+from loguru import logger
+
+from src.core.config import settings
+
 
 class InterceptHandler(logging.Handler):
     """
     Redirects standard logging messages (like uvicorn/fastapi) to Loguru
     so we have ONE unified log stream.
     """
+
     def emit(self, record):
         # Get corresponding Loguru level if it exists
         try:
             level = logger.level(record.levelname).name
         except ValueError:
             # FIX: Convert levelno to its string name for consistency
-            level = record.levelname # Use the string name, not the number
-        
+            level = record.levelname  # Use the string name, not the number
+
         _current_frame: FrameType | None = logging.currentframe()
         depth = 2
 
         if _current_frame is not None:
             _iter_frame: FrameType = _current_frame
             while _iter_frame.f_code.co_filename == logging.__file__:
-                _iter_frame = _iter_frame.f_back # type: ignore[assignment]
+                _iter_frame = _iter_frame.f_back  # type: ignore[assignment]
                 depth += 1
                 if _iter_frame is None:
                     break
 
         logger.opt(depth=depth, exception=record.exc_info).log(
-            level, # This 'level' variable must be a string
-            record.getMessage()
+            level,  # This 'level' variable must be a string
+            record.getMessage(),
         )
-        
+
+
 def setup_logging():
     """
     Configures the logging system. Call this once at startup.
@@ -75,7 +80,7 @@ def setup_logging():
         rotation="10 MB",
         retention="1 week",
         level="WARNING",  # Only save warnings/errors to disk (was DEBUG -> disk spam)
-        compression="zip"
+        compression="zip",
     )
 
     # 5. Hijack Uvicorn & FastAPI logs

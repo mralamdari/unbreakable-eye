@@ -99,12 +99,16 @@ def compare(gt_path, pred_path, category_id=0, iou_threshold=0.5, out_mismatches
     missing_from_pred = gt_frame_nums - pred_frame_nums
     missing_from_gt = pred_frame_nums - gt_frame_nums
     if missing_from_pred:
-        print(f"WARNING: {len(missing_from_pred)} frames are in GT but NOT in predictions "
-              f"(predictions.json run didn't cover them — their GT boxes count as missed "
-              f"below, but that's a coverage gap, not necessarily a detection bug).")
+        print(
+            f"WARNING: {len(missing_from_pred)} frames are in GT but NOT in predictions "
+            f"(predictions.json run didn't cover them — their GT boxes count as missed "
+            f"below, but that's a coverage gap, not necessarily a detection bug)."
+        )
     if missing_from_gt:
-        print(f"NOTE: {len(missing_from_gt)} frames are in predictions but not in GT "
-              f"(ignored — can't validate frames GT never covered).")
+        print(
+            f"NOTE: {len(missing_from_gt)} frames are in predictions but not in GT "
+            f"(ignored — can't validate frames GT never covered)."
+        )
 
     total_tp = total_fp = total_fn = 0
     missed_size_dist = defaultdict(int)
@@ -120,7 +124,7 @@ def compare(gt_path, pred_path, category_id=0, iou_threshold=0.5, out_mismatches
         for gb in gt_boxes:
             gt_size_dist[_size_bucket(_area(gb))] += 1
 
-        matched_gt, matched_pred, missed, extra = match_frame(gt_boxes, pred_boxes, iou_threshold)
+        matched_gt, _matched_pred, missed, extra = match_frame(gt_boxes, pred_boxes, iou_threshold)
 
         total_tp += len(matched_gt)
         total_fn += len(missed)
@@ -133,19 +137,24 @@ def compare(gt_path, pred_path, category_id=0, iou_threshold=0.5, out_mismatches
 
         if missed or extra:
             worst_frames.append((len(missed), frame_num))
-            mismatch_rows.append({
-                "frame_num": frame_num,
-                "gt_count": len(gt_boxes),
-                "pred_count": len(pred_boxes),
-                "matched": len(matched_gt),
-                "missed_by_pipeline": missed,
-                "extra_by_pipeline": extra,
-            })
+            mismatch_rows.append(
+                {
+                    "frame_num": frame_num,
+                    "gt_count": len(gt_boxes),
+                    "pred_count": len(pred_boxes),
+                    "matched": len(matched_gt),
+                    "missed_by_pipeline": missed,
+                    "extra_by_pipeline": extra,
+                }
+            )
 
     recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) else float("nan")
     precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) else float("nan")
-    f1 = (2 * precision * recall / (precision + recall)
-          if (precision + recall) == (precision + recall) and (precision + recall) > 0 else float("nan"))
+    f1 = (
+        2 * precision * recall / (precision + recall)
+        if (precision + recall) == (precision + recall) and (precision + recall) > 0
+        else float("nan")
+    )
 
     print("=" * 60)
     print(f"COMPARISON: {gt_path}  vs  {pred_path}")
@@ -174,13 +183,16 @@ def compare(gt_path, pred_path, category_id=0, iou_threshold=0.5, out_mismatches
 
     if out_mismatches:
         with open(out_mismatches, "w") as f:
-            for row in mismatch_rows:
-                f.write(json.dumps(row) + "\n")
+            f.writelines(json.dumps(row) + "\n" for row in mismatch_rows)
         print(f"\nPer-frame mismatch detail written to {out_mismatches}")
 
     return {
-        "recall": recall, "precision": precision, "f1": f1,
-        "tp": total_tp, "fp": total_fp, "fn": total_fn,
+        "recall": recall,
+        "precision": precision,
+        "f1": f1,
+        "tp": total_tp,
+        "fp": total_fp,
+        "fn": total_fn,
         "missing_frames_in_pred": len(missing_from_pred),
     }
 

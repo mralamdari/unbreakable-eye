@@ -6,7 +6,9 @@ Zone.track_dwell uses pure set operations — no models, cameras, or GPU needed.
 Note: Zone.__init__ requires supervision (sv) which needs the full package,
 but we can test in isolation by creating a Zone manually with minimal setup.
 """
+
 import numpy as np
+
 from src.engine.zones import Zone, ZoneManager
 
 
@@ -35,8 +37,11 @@ class TestZoneInitialization:
     def test_zone_polygon_preserved(self):
         poly = np.array([[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]], dtype=np.float32)
         zone = Zone(
-            zone_id=1, camera_id=1, name="full",
-            polygon=poly, zone_type="area",
+            zone_id=1,
+            camera_id=1,
+            name="full",
+            polygon=poly,
+            zone_type="area",
         )
         np.testing.assert_array_equal(zone.polygon, poly)
 
@@ -94,13 +99,12 @@ class TestZoneDwellTracking:
         exits = zone.track_dwell({1}, 1010.0)  # 2 and 3 leave
         assert len(exits) == 2
         # 2 dwelled 10s, 3 dwelled 10s
-        assert set(tid for tid, _ in exits) == {2, 3}
+        assert {tid for tid, _ in exits} == {2, 3}
 
         exits = zone.track_dwell(set(), 1020.0)  # 1 leaves
         assert len(exits) == 1
         assert exits[0][0] == 1
         assert exits[0][1] == 20.0
-
 
     def test_re_entry_restarts_dwell(self):
         """A person who leaves and re-enters should restart their dwell timer."""

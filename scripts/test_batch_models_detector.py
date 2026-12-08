@@ -6,6 +6,7 @@ Each grid contains 20 frames arranged in 4 rows × 5 cols for that model.
 
 CONFIGURATION — edit these variables directly:
 """
+
 VIDEO_PATH = "data/cr-mini.mp4"
 OUTPUT_DIR = "data/annotations"  # folder for per-model grids
 CONF_THRESH = 0.3
@@ -13,21 +14,22 @@ NUM_FRAMES = 20
 DISPLAY_W, DISPLAY_H = 480, 270  # grid cell size (16:9)
 COLS_PER_ROW = 5  # frames per row in grid (20 frames = 4 rows × 5 cols)
 
+import gc
+import os
+import sys
+
 import cv2
 import numpy as np
-import supervision as sv
-import sys
-import os
-import gc
 import psutil
+import supervision as sv
 
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from src.core.config import settings
+from src.vision.detectors.hf import HFTransformerDetector
 from src.vision.detectors.ultralytics_yolo_onnx import UltralyticsONNXDetector
 from src.vision.detectors.yolox import YOLOXDetector
-from src.vision.detectors.hf import HFTransformerDetector
-from src.core.config import settings
 
 # Model configurations: (name, detector_class, model_path, kwargs, is_transformer)
 MODELS = [
@@ -49,14 +51,24 @@ MODELS = [
         "RFDETR_Nano_ONNX",
         HFTransformerDetector,
         "models/onnx-community/rfdetr_nano-ONNX/onnx/model_quantized.onnx",
-        {"model_name": "rfdetr", "input_dim": (640, 640), "conf_thresh": CONF_THRESH, "device": "cpu"},
+        {
+            "model_name": "rfdetr",
+            "input_dim": (640, 640),
+            "conf_thresh": CONF_THRESH,
+            "device": "cpu",
+        },
         True,  # transformer model - process in chunks
     ),
     (
         "D-FINE_Nano_ONNX",
         HFTransformerDetector,
         "models/onnx-community/dfine_n_coco-ONNX/onnx/model_quantized.onnx",
-        {"model_name": "dfine", "input_dim": (640, 640), "conf_thresh": CONF_THRESH, "device": "cpu"},
+        {
+            "model_name": "dfine",
+            "input_dim": (640, 640),
+            "conf_thresh": CONF_THRESH,
+            "device": "cpu",
+        },
         True,  # transformer model - process in chunks
     ),
 ]
@@ -66,7 +78,7 @@ TRANSFORMER_CHUNK_SIZE = 10
 
 # Colors for each model (BGR) — only used for box drawing
 MODEL_COLORS = [
-    (0, 255, 0),    # Green
+    (0, 255, 0),  # Green
     (255, 165, 0),  # Orange
     (0, 165, 255),  # Gold
     (255, 0, 255),  # Magenta
@@ -75,7 +87,7 @@ MODEL_COLORS = [
 
 def get_memory_gb():
     """Return available memory in GB."""
-    return psutil.virtual_memory().available / (1024 ** 3)
+    return psutil.virtual_memory().available / (1024**3)
 
 
 def check_memory(min_gb=2.0):
@@ -116,17 +128,30 @@ def extract_even_frames(video_path: str, num_frames: int) -> list[np.ndarray]:
     return frames
 
 
-def draw_detections(frame: np.ndarray, detections: sv.Detections, model_name: str, color: tuple) -> np.ndarray:
+def draw_detections(
+    frame: np.ndarray, detections: sv.Detections, model_name: str, color: tuple
+) -> np.ndarray:
     """Draw bounding boxes with class ID and confidence on frame."""
     annotated = frame.copy()
     if len(detections) == 0:
-        cv2.putText(annotated, f"{model_name}: 0 detections", (10, 25),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+        cv2.putText(
+            annotated,
+            f"{model_name}: 0 detections",
+            (10, 25),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            color,
+            2,
+        )
         return annotated
 
     boxes = detections.xyxy.astype(int)
     confs = detections.confidence
-    class_ids = detections.class_id if detections.class_id is not None else np.zeros(len(detections), dtype=int)  # type: ignore
+    class_ids = (
+        detections.class_id
+        if detections.class_id is not None
+        else np.zeros(len(detections), dtype=int)
+    )  # type: ignore
 
     for i, (box, conf, cls_id) in enumerate(zip(boxes, confs, class_ids)):
         x1, y1, x2, y2 = box
@@ -156,7 +181,9 @@ def build_detector(name: str, detector_cls, model_path: str, kwargs: dict):
         return None
 
 
-def run_model_on_frames(detector, frames: list[np.ndarray], model_name: str, is_transformer: bool = False) -> list[sv.Detections]:
+def run_model_on_frames(
+    detector, frames: list[np.ndarray], model_name: str, is_transformer: bool = False
+) -> list[sv.Detections]:
     """Run inference on all frames, using batch if available. Transformers process in chunks."""
     print(f"  Running inference on {len(frames)} frames...")
     if is_transformer:
@@ -164,8 +191,10 @@ def run_model_on_frames(detector, frames: list[np.ndarray], model_name: str, is_
         chunk_size = TRANSFORMER_CHUNK_SIZE
         all_detections = []
         for i in range(0, len(frames), chunk_size):
-            chunk = frames[i:i + chunk_size]
-            print(f"    Chunk {i//chunk_size + 1}/{(len(frames) + chunk_size - 1)//chunk_size} ({len(chunk)} frames)...")
+            chunk = frames[i : i + chunk_size]
+            print(
+                f"    Chunk {i // chunk_size + 1}/{(len(frames) + chunk_size - 1) // chunk_size} ({len(chunk)} frames)..."
+            )
             if hasattr(detector, "predict_batch"):
                 try:
                     chunk_dets = detector.predict_batch(chunk)
@@ -177,7 +206,7 @@ def run_model_on_frames(detector, frames: list[np.ndarray], model_name: str, is_
             all_detections.extend(chunk_dets)
             gc.collect()  # Clean up between chunks
         return all_detections
-    
+
     # Non-transformer: use batch if available
     if hasattr(detector, "predict_batch"):
         try:
@@ -187,8 +216,13 @@ def run_model_on_frames(detector, frames: list[np.ndarray], model_name: str, is_
     return [detector.predict(f) for f in frames]
 
 
-def build_grid_for_model(frames: list[np.ndarray], detections_list: list[sv.Detections],
-                         model_name: str, color: tuple, output_path: str) -> None:
+def build_grid_for_model(
+    frames: list[np.ndarray],
+    detections_list: list[sv.Detections],
+    model_name: str,
+    color: tuple,
+    output_path: str,
+) -> None:
     """Build and save a single model's comparison grid."""
     num_frames = len(frames)
     print(f"  Building grid for {model_name} ({num_frames} frames)...")
@@ -211,14 +245,21 @@ def build_grid_for_model(frames: list[np.ndarray], detections_list: list[sv.Dete
     # Pad last row if needed
     while len(annotated_frames) < n_rows * n_cols:
         blank = np.zeros((DISPLAY_H, DISPLAY_W, 3), dtype=np.uint8)
-        cv2.putText(blank, "empty", (DISPLAY_W // 2 - 30, DISPLAY_H // 2),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (128, 128, 128), 1)
+        cv2.putText(
+            blank,
+            "empty",
+            (DISPLAY_W // 2 - 30, DISPLAY_H // 2),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (128, 128, 128),
+            1,
+        )
         annotated_frames.append(blank)
 
     # Build rows
     grid_rows = []
     for r in range(n_rows):
-        row_frames = annotated_frames[r * n_cols:(r + 1) * n_cols]
+        row_frames = annotated_frames[r * n_cols : (r + 1) * n_cols]
         grid_rows.append(cv2.hconcat(row_frames))
 
     grid = cv2.vconcat(grid_rows)
@@ -233,11 +274,14 @@ def build_grid_for_model(frames: list[np.ndarray], detections_list: list[sv.Dete
         row = fi // n_cols
         x = col * DISPLAY_W + DISPLAY_W // 2 - 15
         y = row * (DISPLAY_H + label_h) + 20
-        cv2.putText(labeled_grid, f"F{fi:02d}", (x, y),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        cv2.putText(
+            labeled_grid, f"F{fi:02d}", (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1
+        )
 
     cv2.imwrite(output_path, labeled_grid)
-    print(f"  ✓ Saved: {output_path} ({labeled_grid.shape[1]}×{labeled_grid.shape[0]}, {total_dets} total detections)")
+    print(
+        f"  ✓ Saved: {output_path} ({labeled_grid.shape[1]}×{labeled_grid.shape[0]}, {total_dets} total detections)"
+    )
 
 
 def main():
@@ -257,7 +301,7 @@ def main():
     print(f"Output dir: {OUTPUT_DIR}/")
     print(f"Models to test: {len(MODELS)}")
     for i, (name, _, path, _, _) in enumerate(MODELS):
-        print(f"  {i+1}. {name} — {path}")
+        print(f"  {i + 1}. {name} — {path}")
     print("=" * 60)
 
     # Initial memory check
@@ -275,9 +319,9 @@ def main():
 
     # Process each model SEQUENTIALLY
     for model_idx, (name, detector_cls, model_path, kwargs, is_transformer) in enumerate(MODELS):
-        print(f"\n{'='*60}")
-        print(f"MODEL {model_idx+1}/{len(MODELS)}: {name}")
-        print(f"{'='*60}")
+        print(f"\n{'=' * 60}")
+        print(f"MODEL {model_idx + 1}/{len(MODELS)}: {name}")
+        print(f"{'=' * 60}")
 
         # Memory check before each model
         if not check_memory(min_gb=1.5):
@@ -291,7 +335,9 @@ def main():
 
         # Run inference
         try:
-            detections_list = run_model_on_frames(detector, frames, name, is_transformer=is_transformer)
+            detections_list = run_model_on_frames(
+                detector, frames, name, is_transformer=is_transformer
+            )
         except Exception as e:
             print(f"  ✗ Inference failed: {e}")
             # Cleanup
@@ -315,10 +361,10 @@ def main():
         gc.collect()
         print(f"  Cleaned up, memory: {get_memory_gb():.1f} GB available")
 
-    print(f"\n{'='*60}")
+    print(f"\n{'=' * 60}")
     print("DONE — Check output folder:")
     print(f"  {os.path.join(settings.BASE_DIR, OUTPUT_DIR)}/")
-    print(f"{'='*60}")
+    print(f"{'=' * 60}")
 
 
 if __name__ == "__main__":

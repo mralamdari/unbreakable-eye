@@ -19,14 +19,16 @@ Output format (native HF export — NOT Roboflow convention):
 """
 
 import os
-import numpy as np
+
 import cv2
+import numpy as np
 import supervision as sv
 from loguru import logger
-from typing import List, Tuple
+
+from src.core.exceptions import InferenceError, ModelLoadError, PostprocessError, PreprocessError
 from src.vision.base import BaseDetector
-from src.vision.utils import create_session, bgr_to_rgb
-from src.core.exceptions import ModelLoadError, InferenceError, PreprocessError, PostprocessError
+from src.vision.utils import bgr_to_rgb, create_session
+
 
 class HFTransformerDetector(BaseDetector):
     """
@@ -61,10 +63,8 @@ class HFTransformerDetector(BaseDetector):
 
         try:
             num_threads = max(1, (os.cpu_count() or 4) // 2 - 1)
-            logger.info(
-                f"Loading Transformer ONNX | path={model_path} | threads={num_threads}"
-            )
-            self.session    = create_session(model_path, num_threads=num_threads)
+            logger.info(f"Loading Transformer ONNX | path={model_path} | threads={num_threads}")
+            self.session = create_session(model_path, num_threads=num_threads)
             self.input_name = self.session.get_inputs()[0].name
 
             if len(self.session.get_outputs()) != 2:
@@ -72,7 +72,7 @@ class HFTransformerDetector(BaseDetector):
                     "Transformer ONNX: expected exactly 2 outputs (pred_boxes + logits)",
                     context={
                         "model_path": model_path,
-                        "outputs":    [o.name for o in self.session.get_outputs()],
+                        "outputs": [o.name for o in self.session.get_outputs()],
                     },
                 )
 
@@ -121,17 +121,14 @@ class HFTransformerDetector(BaseDetector):
             img = bgr_to_rgb(image)
 
             # Plain square resize — no letterbox (Transformer was trained this way).
-            img = cv2.resize(
-                img, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR
-            )
+            img = cv2.resize(img, (self.input_w, self.input_h), interpolation=cv2.INTER_LINEAR)
 
             # Rescale by 1/255 ONLY — do_normalize=false means NO mean/std.
             img = img.astype(np.float32) / 255.0
-            if self.model_name == 'rfdetr':
+            if self.model_name == "rfdetr":
                 _IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-                _IMAGENET_STD  = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+                _IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
                 img = (img - _IMAGENET_MEAN) / _IMAGENET_STD
-                        
 
             # HWC → NCHW, add batch dim
             img = np.transpose(img, (2, 0, 1))[np.newaxis]
@@ -146,7 +143,7 @@ class HFTransformerDetector(BaseDetector):
 
     # ── Output routing ────────────────────────────────────────────────────
 
-    def _split_outputs(self, outputs: list) -> Tuple[np.ndarray, np.ndarray]:
+    def _split_outputs(self, outputs: list) -> tuple[np.ndarray, np.ndarray]:
         """
         Identify (boxes, logits) tensors and strip the batch dimension.
 
@@ -181,7 +178,7 @@ class HFTransformerDetector(BaseDetector):
                 },
             )
 
-        return boxes[0], logits[0]   # strip batch → (N,4), (N,C)
+        return boxes[0], logits[0]  # strip batch → (N,4), (N,C)
 
     # ── Postprocessing ────────────────────────────────────────────────────
 
@@ -189,7 +186,7 @@ class HFTransformerDetector(BaseDetector):
         self,
         boxes: np.ndarray,
         logits: np.ndarray,
-        original_shape: Tuple[int, int],
+        original_shape: tuple[int, int],
     ) -> sv.Detections:
         """
         Decode raw Transformer ONNX outputs into sv.Detections.
@@ -216,18 +213,18 @@ class HFTransformerDetector(BaseDetector):
             img_h, img_w = original_shape
 
             # Step 1-2: sigmoid (unconditional — never gate on np.min) → argmax
-            probs     = 1.0 / (1.0 + np.exp(-logits))              # (N, C)
-            class_ids = np.argmax(probs, axis=1)                    # (N,)
-            scores    = probs[np.arange(len(class_ids)), class_ids] # (N,)
+            probs = 1.0 / (1.0 + np.exp(-logits))  # (N, C)
+            class_ids = np.argmax(probs, axis=1)  # (N,)
+            scores = probs[np.arange(len(class_ids)), class_ids]  # (N,)
 
             # Step 3: confidence filter
             keep = scores > self.confidence_thres
             if not np.any(keep):
                 return sv.Detections.empty()
 
-            scores    = scores[keep]
+            scores = scores[keep]
             class_ids = class_ids[keep]
-            boxes     = boxes[keep]
+            boxes = boxes[keep]
 
             # Step 4: cxcywh → xyxy, scale x/y columns independently
             cx, cy, w, h = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
@@ -259,10 +256,10 @@ class HFTransformerDetector(BaseDetector):
             raise PostprocessError(
                 "Transformer postprocessing failed",
                 context={
-                    "boxes_shape":    list(boxes.shape),
-                    "logits_shape":   list(logits.shape),
+                    "boxes_shape": list(boxes.shape),
+                    "logits_shape": list(logits.shape),
                     "original_shape": original_shape,
-                    "error":          str(e),
+                    "error": str(e),
                 },
             ) from e
 
@@ -282,10 +279,10 @@ class HFTransformerDetector(BaseDetector):
             PreprocessError / InferenceError / PostprocessError
         """
         try:
-            blob          = self.preprocess(image)
-            outputs       = self.session.run(None, {self.input_name: blob})
+            blob = self.preprocess(image)
+            outputs = self.session.run(None, {self.input_name: blob})
             boxes, logits = self._split_outputs(outputs)
-            detections    = self.postprocess(boxes, logits, image.shape[:2])
+            detections = self.postprocess(boxes, logits, image.shape[:2])
 
             logger.debug(f"Transformer predict | detections={len(detections)}")
             return detections
@@ -299,7 +296,7 @@ class HFTransformerDetector(BaseDetector):
                 context={"image_shape": list(image.shape), "error": str(e)},
             ) from e
 
-    def predict_batch(self, frames: List[np.ndarray]) -> List[sv.Detections]:
+    def predict_batch(self, frames: list[np.ndarray]) -> list[sv.Detections]:
         """
         Run Transformer inference on a batch of BGR frames in a single forward pass.
 
@@ -320,11 +317,11 @@ class HFTransformerDetector(BaseDetector):
             return []
 
         try:
-            blobs        = []
-            orig_shapes  = []
+            blobs = []
+            orig_shapes = []
 
             for frame in frames:
-                blobs.append(self.preprocess(frame))        # each (1,3,H,W)
+                blobs.append(self.preprocess(frame))  # each (1,3,H,W)
                 orig_shapes.append(frame.shape[:2])
 
             # Stack into batch (B, 3, H, W) — preprocess already adds batch dim,

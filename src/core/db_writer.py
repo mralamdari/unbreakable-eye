@@ -15,18 +15,19 @@ Queue contract (unchanged from SQLite version):
                                   quality_score)
 """
 
-from loguru import logger
 import time as _time
 
+from loguru import logger
+
 from src.core.database import (
-    write_connection,
-    get_connection,
-    fast_match,
-    store_embedding,
-    fast_min_dist_to_customer,
-    load_cache,
-    embedding_cache,
     archive_stale_customers,
+    embedding_cache,
+    fast_match,
+    fast_min_dist_to_customer,
+    get_connection,
+    load_cache,
+    store_embedding,
+    write_connection,
 )
 
 
@@ -78,8 +79,7 @@ def db_writer_worker(db_queue, response_queues: dict) -> None:
             f"{len(set(_cids.tolist())) if _embs.shape[0] else 0} customers"
         )
     except Exception as e:
-        logger.error(f"Embedding cache hydration FAILED — re-ID will fragment: {e}",
-                     exc_info=True)
+        logger.error(f"Embedding cache hydration FAILED — re-ID will fragment: {e}", exc_info=True)
 
     _last_archive_check = _time.time()
     _ARCHIVE_INTERVAL = 300  # 5 minutes
@@ -91,7 +91,8 @@ def db_writer_worker(db_queue, response_queues: dict) -> None:
         # table is empty, so this only burns a DB round trip every 5 min.
         _reid_on = getattr(
             __import__("src.core.config", fromlist=["settings"]).settings,
-            "REID_ENABLED", False,
+            "REID_ENABLED",
+            False,
         )
         if _reid_on and now - _last_archive_check >= _ARCHIVE_INTERVAL:
             _last_archive_check = now
@@ -145,12 +146,25 @@ def _dispatch(typ: str, cmd: tuple, response_queues: dict) -> None:
             # Phase 3: open/extend the visit row for this sighting
             try:
                 from src.core.database import open_or_extend_visit
+
                 open_or_extend_visit(conn, customer_id, camera_id=cam_id, now=now)
             except Exception as e:
                 logger.warning(f"visit tracking failed for customer {customer_id}: {e}")
 
     elif typ == "store_embedding":
-        _, customer_id, cam_id, emb, now, center_point, bbox_w, bbox_h, quality_score, track_id, ema_alpha = cmd
+        (
+            _,
+            customer_id,
+            cam_id,
+            emb,
+            now,
+            center_point,
+            bbox_w,
+            bbox_h,
+            quality_score,
+            track_id,
+            ema_alpha,
+        ) = cmd
         logger.debug(f"DB writer: store_embedding for customer {customer_id}, cam {cam_id}")
         with write_connection() as conn:
             # Camera may have been deleted while its pipeline was still running
@@ -160,9 +174,7 @@ def _dispatch(typ: str, cmd: tuple, response_queues: dict) -> None:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1 FROM cameras WHERE id = %s", (cam_id,))
                 if cur.fetchone() is None:
-                    logger.debug(
-                        f"store_embedding skipped — camera {cam_id} no longer in DB"
-                    )
+                    logger.debug(f"store_embedding skipped — camera {cam_id} no longer in DB")
                     return
             store_embedding(
                 conn,
@@ -180,7 +192,7 @@ def _dispatch(typ: str, cmd: tuple, response_queues: dict) -> None:
 
     elif typ == "min_dist_to_customer":
         _, emb, customer_id, request_id, cam_id = cmd
-        dist        = fast_min_dist_to_customer(emb, customer_id)
+        dist = fast_min_dist_to_customer(emb, customer_id)
         reply_queue = response_queues.get(cam_id)
         if reply_queue is None:
             logger.warning(f"min_dist dropped — no response queue for cam {cam_id}")
@@ -193,8 +205,9 @@ def _dispatch(typ: str, cmd: tuple, response_queues: dict) -> None:
     elif typ == "match_or_register":
         # cmd may carry an 11th element: set of customer_ids owned by live
         # local trackers (track_to_customer.values()) — optional for back-compat.
-        _, emb, cam_id, now, request_id, center_point, \
-            bbox_w, bbox_h, track_id, quality_score = cmd[:10]
+        _, emb, cam_id, now, request_id, center_point, bbox_w, bbox_h, track_id, quality_score = (
+            cmd[:10]
+        )
         exclude_ids = cmd[10] if len(cmd) > 10 else None
         logger.debug(f"DB writer: match_or_register for cam {cam_id}, tracker {track_id}")
 
@@ -215,9 +228,7 @@ def _dispatch(typ: str, cmd: tuple, response_queues: dict) -> None:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1 FROM cameras WHERE id = %s", (cam_id,))
                 if cur.fetchone() is None:
-                    logger.debug(
-                        f"match_or_register skipped — camera {cam_id} no longer in DB"
-                    )
+                    logger.debug(f"match_or_register skipped — camera {cam_id} no longer in DB")
                     reply_queue = response_queues.get(cam_id)
                     if reply_queue:
                         reply_queue.put((request_id, None, False, None))
@@ -240,6 +251,7 @@ def _dispatch(typ: str, cmd: tuple, response_queues: dict) -> None:
                 # Phase 3: open/extend the visit row
                 try:
                     from src.core.database import open_or_extend_visit
+
                     open_or_extend_visit(conn, customer_id, camera_id=cam_id, now=now)
                 except Exception as e:
                     logger.warning(f"visit tracking failed for customer {customer_id}: {e}")
@@ -272,6 +284,7 @@ def _dispatch(typ: str, cmd: tuple, response_queues: dict) -> None:
                 # Phase 3: a brand-new customer's first visit row
                 try:
                     from src.core.database import open_or_extend_visit
+
                     open_or_extend_visit(conn, customer_id, camera_id=cam_id, now=now)
                 except Exception as e:
                     logger.warning(f"visit tracking failed for new customer {customer_id}: {e}")
@@ -290,6 +303,7 @@ def _dispatch(typ: str, cmd: tuple, response_queues: dict) -> None:
         _, zone_id, cam_id, direction, now, customer_id = cmd
         with write_connection() as conn:
             from src.core.database import record_line_crossing
+
             record_line_crossing(
                 conn,
                 zone_id=zone_id,

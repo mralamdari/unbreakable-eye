@@ -1,0 +1,36 @@
+profiles:
+  cpu_basic:
+    device: cpu
+    model_arch: yolo_onnx
+    reid_enabled: "false"
+    working_height: 512
+    working_width: 512
+    max_batch_size: 4
+  cpu_many_cams:
+    device: cpu
+    model_arch: openvino
+    reid_enabled: "false"
+    max_batch_size: 8
+  gpu_counting:
+    device: cuda
+    model_arch: ultralytics
+    reid_enabled: "false"
+    max_batch_size: 16
+  gpu_reid:
+    device: cuda
+    model_arch: yolo_onnx
+    reid_enabled: "true"
+    max_batch_size: 8
+  # Compose overlay chain. The GPU overlay is only added for CUDA profiles.
+  compose_base:
+    - docker-compose.yml
+    - docker-compose.prod.yml
+
+  compose_extra: "{{ ['docker-compose.gpu.yml'] if active.device == 'cuda' else [] }}"
+
+  compose_files: "{{ compose_base + compose_extra }}"
+
+  # → "-f docker-compose.yml -f docker-compose.prod.yml [-f docker-compose.gpu.yml]"
+  compose_cmd: "docker compose {{ compose_files | map('regex_replace', '^', '-f ') | join(' ') }}"
+
+active: "{{ profiles[profile] }}"

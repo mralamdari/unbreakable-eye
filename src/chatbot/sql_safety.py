@@ -33,31 +33,70 @@ from typing import Any
 
 from loguru import logger
 
-
 # ── Hard-coded allow-lists ──────────────────────────────────────────────────
 
 #: Tables the chatbot can read. The user/cameras join is the only
 #: way to scope by tenant; everything else is reachable through cameras.
 ALLOWED_TABLES: dict[str, set[str]] = {
-    "cameras":          {"id", "user_id", "name", "created_at", "rtsp_url", "location"},
-    "customers":        {"id", "first_seen", "last_seen", "total_visits"},
-    "embeddings":       {"id", "customer_id", "camera_id", "timestamp",
-                         "center_x", "center_y", "bbox_w", "bbox_h"},
-    "detection_events": {"id", "camera_id", "tracker_id", "customer_id", "timestamp",
-                         "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2",
-                         "confidence", "center_x", "center_y", "zone_id"},
-    "zone_events":      {"id", "zone_id", "camera_id", "customer_id", "tracker_id",
-                         "event_type", "timestamp", "dwell_seconds"},
-    "analytics_hourly": {"id", "camera_id", "hour_bucket", "unique_visitors",
-                         "total_detections", "peak_occupancy", "new_visitors",
-                         "return_visitors", "avg_dwell_secs"},
-    "zones":            {"id", "camera_id", "name", "zone_type", "color", "created_at"},
+    "cameras": {"id", "user_id", "name", "created_at", "rtsp_url", "location"},
+    "customers": {"id", "first_seen", "last_seen", "total_visits"},
+    "embeddings": {
+        "id",
+        "customer_id",
+        "camera_id",
+        "timestamp",
+        "center_x",
+        "center_y",
+        "bbox_w",
+        "bbox_h",
+    },
+    "detection_events": {
+        "id",
+        "camera_id",
+        "tracker_id",
+        "customer_id",
+        "timestamp",
+        "bbox_x1",
+        "bbox_y1",
+        "bbox_x2",
+        "bbox_y2",
+        "confidence",
+        "center_x",
+        "center_y",
+        "zone_id",
+    },
+    "zone_events": {
+        "id",
+        "zone_id",
+        "camera_id",
+        "customer_id",
+        "tracker_id",
+        "event_type",
+        "timestamp",
+        "dwell_seconds",
+    },
+    "analytics_hourly": {
+        "id",
+        "camera_id",
+        "hour_bucket",
+        "unique_visitors",
+        "total_detections",
+        "peak_occupancy",
+        "new_visitors",
+        "return_visitors",
+        "avg_dwell_secs",
+    },
+    "zones": {"id", "camera_id", "name", "zone_type", "color", "created_at"},
 }
 
 #: Columns that carry a Unix-epoch timestamp. Queries on these columns
 #: must have a `since_seconds` filter, or be rejected.
 TIMESTAMP_COLUMNS: set[str] = {
-    "first_seen", "last_seen", "timestamp", "hour_bucket", "created_at",
+    "first_seen",
+    "last_seen",
+    "timestamp",
+    "hour_bucket",
+    "created_at",
 }
 
 #: SQL aggregate functions allowed in the "aggregates" intent field.
@@ -80,11 +119,13 @@ _IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 # ── Error type so callers can distinguish "malicious" from "malformed" ──
 
+
 class SQLSafetyError(ValueError):
     """The query intent is malformed or violates a safety rule."""
 
 
 # ── Public API ──────────────────────────────────────────────────────────────
+
 
 def build_select(
     intent: dict[str, Any],
@@ -150,19 +191,17 @@ def build_select(
     limit_sql = f"LIMIT {limit}"  # safe — int only, validated above
 
     sql = (
-        f"SELECT {select_clause} "
-        f"FROM {from_sql} "
-        f"{where_sql} "
-        f"{group_sql} "
-        f"{order_sql} "
-        f"{limit_sql}"
-    ).strip().replace("  ", " ")
+        (f"SELECT {select_clause} FROM {from_sql} {where_sql} {group_sql} {order_sql} {limit_sql}")
+        .strip()
+        .replace("  ", " ")
+    )
 
     logger.debug(f"chatbot SQL: {sql}  params={params}")
     return sql, params
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
+
 
 def _require_str(d: dict, key: str) -> str:
     v = d.get(key)
@@ -236,21 +275,25 @@ def _build_from_clause(table: str, user_id: int) -> tuple[str, list[Any], str]:
         return "cameras", [], "user_id = %s"
     if table == "customers":
         # customers are user-scoped via the embeddings->cameras chain
-        return ("customers c",
-                [],
+        return (
+            "customers c",
+            [],
+            (
                 "EXISTS (SELECT 1 FROM embeddings e "
                 "        JOIN cameras cam ON cam.id = e.camera_id "
-                "        WHERE e.customer_id = c.id AND cam.user_id = %s)")
+                "        WHERE e.customer_id = c.id AND cam.user_id = %s)"
+            ),
+        )
     if table == "zones":
-        return ("zones z JOIN cameras cam ON cam.id = z.camera_id",
-                [],
-                "cam.user_id = %s")
+        return ("zones z JOIN cameras cam ON cam.id = z.camera_id", [], "cam.user_id = %s")
     # All other tables (embeddings, detection_events, zone_events,
     # analytics_hourly) carry camera_id and reach user scope via cameras.
     alias = table[0]
-    return (f"{table} {alias} JOIN cameras cam ON cam.id = {alias}.camera_id",
-            [],
-            "cam.user_id = %s")
+    return (
+        f"{table} {alias} JOIN cameras cam ON cam.id = {alias}.camera_id",
+        [],
+        "cam.user_id = %s",
+    )
 
 
 def _has_time_filter(filters: list) -> bool:
@@ -295,7 +338,7 @@ def _build_filter(
         if seconds < 0:
             raise SQLSafetyError("since_seconds must be non-negative")
         # Hard cap: even if the LLM asks for 10 years, the time bound says no.
-        max_secs = (time_bound_seconds or (time_bound_days * 86_400))
+        max_secs = time_bound_seconds or (time_bound_days * 86_400)
         seconds = min(seconds, max_secs)
         return f"{col} >= %s", [_now() - seconds]
 
@@ -306,7 +349,9 @@ def _build_filter(
             if op == "IN" and isinstance(v, list):
                 placeholders = ", ".join(["%s"] * len(v))
                 return f"{col} IN ({placeholders})", list(v)
-            raise SQLSafetyError("only scalar values allowed in filter.value (or use IN with a list)")
+            raise SQLSafetyError(
+                "only scalar values allowed in filter.value (or use IN with a list)"
+            )
         return f"{col} {op} %s", [v]
 
     raise SQLSafetyError("filter must have either 'value' or 'since_seconds'")
@@ -351,4 +396,5 @@ def _build_order_by(order_by: Any, allowed_cols: set[str]) -> str:
 def _now() -> float:
     """Single helper so the time-bound logic is testable by monkeypatching."""
     import time
+
     return time.time()

@@ -20,16 +20,15 @@ Options:
 import argparse
 import os
 import sys
+
 import cv2
-import numpy as np
 
 # Add project root to path so imports work
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.vision.detectors.ultralytics_yolo_onnx import UltralyticsONNXDetector
-from src.vision.detectors.openvino import OpenVinoDetector
 from src.core.config import settings
-from src.vision.utils import create_session
+from src.vision.detectors.openvino import OpenVinoDetector
+from src.vision.detectors.ultralytics_yolo_onnx import UltralyticsONNXDetector
 
 
 def main():
@@ -103,8 +102,10 @@ def main():
                 c = confs[i]
                 cls = classes[i] if classes is not None else -1
                 label = "person" if cls == 0 else f"class_{cls}"
-                print(f"         [{i}] {label} conf={c:.3f} box=({int(x1)},{int(y1)},{int(x2)},{int(y2)}) "
-                      f"size={int(x2-x1)}x{int(y2-y1)}")
+                print(
+                    f"         [{i}] {label} conf={c:.3f} box=({int(x1)},{int(y1)},{int(x2)},{int(y2)}) "
+                    f"size={int(x2 - x1)}x{int(y2 - y1)}"
+                )
 
         # Visualization
         if args.show:
@@ -117,8 +118,9 @@ def main():
                     color = (0, 255, 0) if cls == 0 else (0, 0, 255)
                     cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
                     label = f"person {c:.2f}" if cls == 0 else f"class_{cls} {c:.2f}"
-                    cv2.putText(annotated, label, (x1, y1 - 5),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+                    cv2.putText(
+                        annotated, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1
+                    )
             cv2.imshow("Detector Test", annotated)
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break

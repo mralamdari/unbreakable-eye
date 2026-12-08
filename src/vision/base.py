@@ -7,6 +7,7 @@ them interchangeably.
 """
 
 import abc
+
 import numpy as np
 import supervision as sv
 
@@ -54,7 +55,7 @@ class BaseDetector(abc.ABC):
 
     def close(self) -> None:
         """Release model resources (sessions, handles). Default: no-op."""
-        return None
+        return
 
     @property
     def name(self) -> str:

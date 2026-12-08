@@ -4,9 +4,12 @@ Tests for the HeatmapAccumulator (src/engine/heatmap.py).
 Tests the core math — Gaussian kernel generation, position addition,
 exponential decay, and normalization. These are pure numpy operations.
 """
+
 import time
+
 import numpy as np
 import pytest
+
 from src.engine.heatmap import HeatmapAccumulator
 
 
@@ -101,7 +104,8 @@ class TestHeatmapDecay:
     def test_decay_by_known_factor(self):
         """With HEATMAP_DECAY_RATE=0.5, after 1s the weight should halve."""
         hm = HeatmapAccumulator(width=100, height=100)
-        import src.core.config as config
+        from src.core import config
+
         original = config.settings.HEATMAP_DECAY_RATE
         config.settings.HEATMAP_DECAY_RATE = 0.5
         try:

@@ -12,15 +12,16 @@ Responsibilities:
   4. Run retention cleanup (raw 7 days, aggregate 30 days)
 """
 
-import time
 import math
+import time
+
 from loguru import logger
 
 from src.core.database import (
-    write_connection,
-    purge_old_detection_events,
     purge_old_analytics,
+    purge_old_detection_events,
     purge_old_zone_events,
+    write_connection,
 )
 
 
@@ -85,7 +86,9 @@ def analytics_writer_worker(analytics_queue) -> None:
 
             # Periodic hourly aggregation
             if now - last_aggregation >= AGGREGATION_INTERVAL:
-                logger.info(f"Analytics stats: {events_received} events received, {len(batch)} in batch")
+                logger.info(
+                    f"Analytics stats: {events_received} events received, {len(batch)} in batch"
+                )
                 _aggregate_hourly()
                 last_aggregation = now
             continue
@@ -131,55 +134,65 @@ def _aggregate_hourly() -> None:
     # Backfill window must cover the raw retention period, otherwise any
     # hour missed while this writer was down is purged unaggregated.
     from src.core.config import settings as _settings
+
     _backfill_hours = max(24, int(_settings.RAW_RETENTION_DAYS) * 24)
     hours = [current_hour - (i + 1) * 3600 for i in range(_backfill_hours)]
 
     try:
-        with write_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id FROM cameras")
-                cameras = [r["id"] for r in cur.fetchall()]
+        with write_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id FROM cameras")
+            cameras = [r["id"] for r in cur.fetchall()]
 
-                for hour_start in hours:
-                    hour_end = hour_start + 3600
-                    for cam_id in cameras:
-                        # Skip if already aggregated
-                        cur.execute(
-                            "SELECT 1 FROM analytics_hourly WHERE camera_id = %s AND hour_bucket = %s",
-                            (cam_id, hour_start),
-                        )
-                        if cur.fetchone():
-                            continue
+            for hour_start in hours:
+                hour_end = hour_start + 3600
+                for cam_id in cameras:
+                    # Skip if already aggregated
+                    cur.execute(
+                        "SELECT 1 FROM analytics_hourly WHERE camera_id = %s AND hour_bucket = %s",
+                        (cam_id, hour_start),
+                    )
+                    if cur.fetchone():
+                        continue
 
-                        # Unique visitors
-                        cur.execute("""
+                    # Unique visitors
+                    cur.execute(
+                        """
                             SELECT COUNT(DISTINCT tracker_id) AS uv
                             FROM detection_events
                             WHERE camera_id = %s AND timestamp >= %s AND timestamp < %s
-                        """, (cam_id, hour_start, hour_end))
-                        uv = cur.fetchone()["uv"] or 0
+                        """,
+                        (cam_id, hour_start, hour_end),
+                    )
+                    uv = cur.fetchone()["uv"] or 0
 
-                        # Total detections
-                        cur.execute("""
+                    # Total detections
+                    cur.execute(
+                        """
                             SELECT COUNT(*) AS td
                             FROM detection_events
                             WHERE camera_id = %s AND timestamp >= %s AND timestamp < %s
-                        """, (cam_id, hour_start, hour_end))
-                        td = cur.fetchone()["td"] or 0
+                        """,
+                        (cam_id, hour_start, hour_end),
+                    )
+                    td = cur.fetchone()["td"] or 0
 
-                        # Avg dwell
-                        cur.execute("""
+                    # Avg dwell
+                    cur.execute(
+                        """
                             SELECT AVG(dwell_seconds) AS ad
                             FROM zone_events
                             WHERE camera_id = %s AND event_type = 'exit'
                               AND timestamp >= %s AND timestamp < %s AND dwell_seconds > 0
-                        """, (cam_id, hour_start, hour_end))
-                        ad = cur.fetchone()["ad"] or 0
+                        """,
+                        (cam_id, hour_start, hour_end),
+                    )
+                    ad = cur.fetchone()["ad"] or 0
 
-                        # Peak occupancy — per-second buckets (FLOOR(timestamp) is
-                        # epoch seconds since timestamp is DOUBLE). Cap subquery
-                        # for perf on busy hours.
-                        cur.execute("""
+                    # Peak occupancy — per-second buckets (FLOOR(timestamp) is
+                    # epoch seconds since timestamp is DOUBLE). Cap subquery
+                    # for perf on busy hours.
+                    cur.execute(
+                        """
                             SELECT MAX(cnt) AS po FROM (
                                 SELECT COUNT(DISTINCT tracker_id) AS cnt
                                 FROM detection_events
@@ -187,11 +200,14 @@ def _aggregate_hourly() -> None:
                                 GROUP BY FLOOR(timestamp)
                                 LIMIT 3600
                             ) sub
-                        """, (cam_id, hour_start, hour_end))
-                        po = cur.fetchone()["po"] or 0
+                        """,
+                        (cam_id, hour_start, hour_end),
+                    )
+                    po = cur.fetchone()["po"] or 0
 
-                        # New vs returning
-                        cur.execute("""
+                    # New vs returning
+                    cur.execute(
+                        """
                             SELECT
                                 COUNT(DISTINCT de.customer_id) FILTER (
                                     WHERE c.total_visits = 1 OR c.total_visits IS NULL
@@ -202,19 +218,26 @@ def _aggregate_hourly() -> None:
                             FROM detection_events de
                             LEFT JOIN customers c ON c.id = de.customer_id
                             WHERE de.camera_id = %s AND de.timestamp >= %s AND de.timestamp < %s
-                        """, (cam_id, hour_start, hour_end))
-                        vr = cur.fetchone()
-                        nv = vr["nv"] or 0
-                        rv = vr["rv"] or 0
+                        """,
+                        (cam_id, hour_start, hour_end),
+                    )
+                    vr = cur.fetchone()
+                    nv = vr["nv"] or 0
+                    rv = vr["rv"] or 0
 
-                        cur.execute("""
+                    cur.execute(
+                        """
                             INSERT INTO analytics_hourly
                             (camera_id, hour_bucket, unique_visitors, total_detections,
                              avg_dwell_secs, peak_occupancy, new_visitors, return_visitors)
                             VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                        """, (cam_id, hour_start, uv, td, ad, po, nv, rv))
+                        """,
+                        (cam_id, hour_start, uv, td, ad, po, nv, rv),
+                    )
 
-                logger.info(f"Hourly aggregation complete | hours={len(hours)} | cameras={len(cameras)}")
+            logger.info(
+                f"Hourly aggregation complete | hours={len(hours)} | cameras={len(cameras)}"
+            )
     except Exception as e:
         logger.error(f"Hourly aggregation failed: {e}", exc_info=True)
 
@@ -230,41 +253,43 @@ def _flush_batch(batch: list) -> None:
 
     logger.debug(f"Flushing {len(batch)} detection events (cam={batch[0].get('camera_id')})")
     try:
-        with write_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id FROM cameras")
-                valid_cams = {r["id"] for r in cur.fetchall()}
-                rows = [ev for ev in batch if ev.get("camera_id") in valid_cams]
-                dropped = len(batch) - len(rows)
-                if dropped:
-                    logger.warning(f"Dropping {dropped} events for deleted cameras")
-                for ev in rows:
-                    try:
-                        cur.execute("SAVEPOINT batch_row")
-                        cur.execute(
-                            """INSERT INTO detection_events
+        with write_connection() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id FROM cameras")
+            valid_cams = {r["id"] for r in cur.fetchall()}
+            rows = [ev for ev in batch if ev.get("camera_id") in valid_cams]
+            dropped = len(batch) - len(rows)
+            if dropped:
+                logger.warning(f"Dropping {dropped} events for deleted cameras")
+            for ev in rows:
+                try:
+                    cur.execute("SAVEPOINT batch_row")
+                    cur.execute(
+                        """INSERT INTO detection_events
                                (camera_id, tracker_id, customer_id, timestamp,
                                 bbox_x1, bbox_y1, bbox_x2, bbox_y2, confidence,
                                 center_x, center_y, zone_id, velocity_x, velocity_y)
                                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                            (
-                                ev["camera_id"],
-                                ev.get("tracker_id"),
-                                ev.get("customer_id"),
-                                ev["timestamp"],
-                                ev.get("bbox_x1"), ev.get("bbox_y1"),
-                                ev.get("bbox_x2"), ev.get("bbox_y2"),
-                                ev.get("confidence"),
-                                ev.get("center_x"), ev.get("center_y"),
-                                ev.get("zone_id"),
-                                ev.get("velocity_x", 0),
-                                ev.get("velocity_y", 0),
-                            ),
-                        )
-                        cur.execute("RELEASE SAVEPOINT batch_row")
-                    except Exception as row_e:
-                        cur.execute("ROLLBACK TO SAVEPOINT batch_row")
-                        logger.warning(f"Skipping bad detection row: {row_e}")
+                        (
+                            ev["camera_id"],
+                            ev.get("tracker_id"),
+                            ev.get("customer_id"),
+                            ev["timestamp"],
+                            ev.get("bbox_x1"),
+                            ev.get("bbox_y1"),
+                            ev.get("bbox_x2"),
+                            ev.get("bbox_y2"),
+                            ev.get("confidence"),
+                            ev.get("center_x"),
+                            ev.get("center_y"),
+                            ev.get("zone_id"),
+                            ev.get("velocity_x", 0),
+                            ev.get("velocity_y", 0),
+                        ),
+                    )
+                    cur.execute("RELEASE SAVEPOINT batch_row")
+                except Exception as row_e:
+                    cur.execute("ROLLBACK TO SAVEPOINT batch_row")
+                    logger.warning(f"Skipping bad detection row: {row_e}")
 
         logger.debug(f"Flushed {len(batch)} detection events")
     finally:
@@ -273,23 +298,22 @@ def _flush_batch(batch: list) -> None:
 
 def _write_zone_event(ev: dict) -> None:
     """Write a single zone entry/exit event."""
-    with write_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """INSERT INTO zone_events
+    with write_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            """INSERT INTO zone_events
                    (zone_id, camera_id, customer_id, tracker_id,
                     event_type, timestamp, dwell_seconds)
                    VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                (
-                    ev["zone_id"],
-                    ev["camera_id"],
-                    ev.get("customer_id"),
-                    ev.get("tracker_id"),
-                    ev["event_type"],
-                    ev["timestamp"],
-                    ev.get("dwell_seconds", 0),
-                ),
-            )
+            (
+                ev["zone_id"],
+                ev["camera_id"],
+                ev.get("customer_id"),
+                ev.get("tracker_id"),
+                ev["event_type"],
+                ev["timestamp"],
+                ev.get("dwell_seconds", 0),
+            ),
+        )
 
 
 def _run_retention() -> None:
@@ -304,6 +328,7 @@ def _run_retention() -> None:
         # Phase 3: close visits whose customer hasn't been seen for 30min
         try:
             from src.core.database import close_stale_visits
+
             closed = close_stale_visits(conn, stale_after_sec=1800.0)
             if closed:
                 logger.info(f"Closed {closed} stale visit(s)")

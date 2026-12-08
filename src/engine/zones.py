@@ -7,10 +7,10 @@ to inference resolution at runtime. Supports two types:
   - 'line': LineZone for entry/exit counting
 """
 
+from dataclasses import dataclass, field
+
 import numpy as np
 import supervision as sv
-from dataclasses import dataclass, field
-from typing import Optional
 
 
 def polygon_or_default(pixel_poly: np.ndarray) -> np.ndarray:
@@ -25,17 +25,18 @@ def polygon_or_default(pixel_poly: np.ndarray) -> np.ndarray:
 @dataclass
 class Zone:
     """A named region on a camera's field of view."""
+
     zone_id: int
     camera_id: int
     name: str
-    polygon: np.ndarray       # normalized (0-1) coordinates
-    zone_type: str            # 'area' | 'line'
+    polygon: np.ndarray  # normalized (0-1) coordinates
+    zone_type: str  # 'area' | 'line'
     color: str = "#4f8cff"
     zone_kind: str = "general"  # 'entry' | 'checkout' | 'queue' | 'browse' | 'general'
 
     # Runtime state (not persisted)
-    _sv_zone: Optional[sv.PolygonZone] = field(default=None, repr=False)
-    _line_zone: Optional[sv.LineZone] = field(default=None, repr=False)
+    _sv_zone: sv.PolygonZone | None = field(default=None, repr=False)
+    _line_zone: sv.LineZone | None = field(default=None, repr=False)
     _dwell_start: dict = field(default_factory=dict, repr=False)
     _inside_now: set = field(default_factory=set, repr=False)
 
@@ -93,13 +94,13 @@ class Zone:
         if isinstance(result[0], np.ndarray) and result[0].dtype == bool:
             # New API: (crossed_in_mask, crossed_out_mask)
             crossed_in, crossed_out = result[0], result[1]
-            new_in  = int(np.count_nonzero(crossed_in))
+            new_in = int(np.count_nonzero(crossed_in))
             new_out = int(np.count_nonzero(crossed_out))
-            self._total_in  = getattr(self, "_total_in",  0) + new_in
+            self._total_in = getattr(self, "_total_in", 0) + new_in
             self._total_out = getattr(self, "_total_out", 0) + new_out
-            in_idx  = np.where(crossed_in)[0]
+            in_idx = np.where(crossed_in)[0]
             out_idx = np.where(crossed_out)[0]
-            in_dets  = detections[in_idx] if len(in_idx) else np.array([], dtype=int)
+            in_dets = detections[in_idx] if len(in_idx) else np.array([], dtype=int)
             out_dets = detections[out_idx] if len(out_idx) else np.array([], dtype=int)
             return self._total_in, self._total_out, in_dets, out_dets
 
@@ -159,7 +160,9 @@ class ZoneManager:
         self._zones[camera_id] = zones
         return zones
 
-    def init_zones_for_camera(self, camera_id: int, frame_width: int, frame_height: int) -> list[Zone]:
+    def init_zones_for_camera(
+        self, camera_id: int, frame_width: int, frame_height: int
+    ) -> list[Zone]:
         """Initialize supervision zones with pixel coordinates for a camera."""
         zones = self._zones.get(camera_id, [])
         for zone in zones:

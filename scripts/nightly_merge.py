@@ -13,16 +13,17 @@ Run via cron or systemd timer:
 """
 
 import argparse
-import sys
 import os
+import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
 from loguru import logger
+
 from src.core.database import (
-    get_connection,
     get_archived_customers,
+    get_connection,
     merge_archived_customers,
 )
 
@@ -75,10 +76,15 @@ def find_merge_pairs(dists: np.ndarray, threshold: float) -> list[tuple[int, int
 
 def main():
     parser = argparse.ArgumentParser(description="Nightly merge of archived customers")
-    parser.add_argument("--threshold", type=float, default=0.40,
-                        help="Max L2 distance to consider two customers as the same person")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="Show what would be merged without actually merging")
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=0.40,
+        help="Max L2 distance to consider two customers as the same person",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Show what would be merged without actually merging"
+    )
     args = parser.parse_args()
 
     logger.info("Nightly merge starting...")
@@ -121,8 +127,9 @@ def main():
             else:
                 merges_done += 1
 
-    logger.info(f"Nightly merge complete: {merges_done} merges "
-                f"({'dry run' if args.dry_run else 'applied'})")
+    logger.info(
+        f"Nightly merge complete: {merges_done} merges ({'dry run' if args.dry_run else 'applied'})"
+    )
 
 
 if __name__ == "__main__":

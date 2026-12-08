@@ -59,3 +59,8 @@ cloudflare-worker/node_modules/
 # OS
 .DS_Store
 Thumbs.db
+
+
+#secrets
+ansible/inventory.ini
+ansible/prod.env

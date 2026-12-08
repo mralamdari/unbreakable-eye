@@ -4,17 +4,15 @@ Best for: Edge deployment, consistent cross-platform performance.
 """
 
 import os
+
 import numpy as np
 import supervision as sv
 from loguru import logger
-from typing import Tuple
 
 from src.core.config import settings
+from src.core.exceptions import InferenceError, PostprocessError, PreprocessError
 from src.vision.base import BaseDetector
-from src.vision.utils import (
-        create_session, letterbox,
-        to_chw_float32, scale_boxes)
-from src.core.exceptions import InferenceError, PreprocessError, PostprocessError
+from src.vision.utils import create_session, letterbox, scale_boxes, to_chw_float32
 
 
 class UltralyticsONNXDetector(BaseDetector):
@@ -28,7 +26,7 @@ class UltralyticsONNXDetector(BaseDetector):
         model_path: str,
         conf_thresh: float = 0.45,
         iou_thres: float = 0.45,
-        device: str = "cpu"
+        device: str = "cpu",
     ):
         """
         Args:
@@ -55,10 +53,10 @@ class UltralyticsONNXDetector(BaseDetector):
             logger.error(f"Failed to initialize YOLO ONNX detector: {e}")
             raise
 
-    def preprocess(self, image: np.ndarray) -> Tuple[np.ndarray, Tuple[int, int]]:
+    def preprocess(self, image: np.ndarray) -> tuple[np.ndarray, tuple[int, int]]:
         """
         Preprocess image for YOLO ONNX inference.
-        
+
         Applies: BGR→RGB, letterbox padding, normalization, HWC→CHW.
 
         Args:
@@ -77,26 +75,22 @@ class UltralyticsONNXDetector(BaseDetector):
                 image,
                 self.input_size[0],  # target_h
                 self.input_size[1],  # target_w
-                pad_value=114  # YOLO uses gray padding
+                pad_value=114,  # YOLO uses gray padding
             )
 
             # Normalize and convert to CHW float32
             input_tensor = to_chw_float32(img_padded, normalize=True)
-            
+
             return input_tensor, (top_pad, left_pad)
 
         except Exception as e:
             logger.error(f"YOLO preprocessing failed: {e}")
             raise PreprocessError(
-                "YOLO preprocessing failed",
-                context={"image_shape": image.shape, "error": str(e)}
+                "YOLO preprocessing failed", context={"image_shape": image.shape, "error": str(e)}
             ) from e
 
     def postprocess(
-        self,
-        output: np.ndarray,
-        pad: Tuple[int, int],
-        original_shape: Tuple[int, int]
+        self, output: np.ndarray, pad: tuple[int, int], original_shape: tuple[int, int]
     ) -> sv.Detections:
         """
         Decode raw YOLO ONNX output and apply NMS.
@@ -116,7 +110,7 @@ class UltralyticsONNXDetector(BaseDetector):
             # Squeeze batch dimension if present
             if output.ndim == 3:
                 output = np.squeeze(output, axis=0)
-            
+
             # Transpose if needed: (84, N) → (N, 84)
             if output.shape[0] == 84:
                 output = output.T
@@ -128,7 +122,7 @@ class UltralyticsONNXDetector(BaseDetector):
             # Confidence filtering
             max_scores = np.max(scores, axis=1)
             mask = max_scores >= self.confidence_thres
-            
+
             if not np.any(mask):
                 return sv.Detections.empty()
 
@@ -141,14 +135,15 @@ class UltralyticsONNXDetector(BaseDetector):
             y1 = cy - h / 2
             x2 = cx + w / 2
             y2 = cy + h / 2
-            
+
             boxes_xyxy = np.stack([x1, y1, x2, y2], axis=1).astype(np.float32)
 
             # Remove padding and scale back to original image
             top_pad, left_pad = pad
-            gain = min(self.input_size[0] / original_shape[0],
-                      self.input_size[1] / original_shape[1])
-            
+            gain = min(
+                self.input_size[0] / original_shape[0], self.input_size[1] / original_shape[1]
+            )
+
             boxes_xyxy[:, 0] = (boxes_xyxy[:, 0] - left_pad) / gain
             boxes_xyxy[:, 1] = (boxes_xyxy[:, 1] - top_pad) / gain
             boxes_xyxy[:, 2] = (boxes_xyxy[:, 2] - left_pad) / gain
@@ -156,28 +151,33 @@ class UltralyticsONNXDetector(BaseDetector):
 
             # Clip to original image boundaries
             boxes_xyxy = scale_boxes(
-                boxes_xyxy, 1.0, 1.0,
-                clip_h=original_shape[0],
-                clip_w=original_shape[1]
+                boxes_xyxy, 1.0, 1.0, clip_h=original_shape[0], clip_w=original_shape[1]
             )
 
             # Apply NMS
-            nms_values = np.stack([boxes_xyxy[:, 0], boxes_xyxy[:, 1],
-                                   boxes_xyxy[:, 2], boxes_xyxy[:, 3],
-                                   max_scores], axis=1).astype(np.float32)
+            nms_values = np.stack(
+                [
+                    boxes_xyxy[:, 0],
+                    boxes_xyxy[:, 1],
+                    boxes_xyxy[:, 2],
+                    boxes_xyxy[:, 3],
+                    max_scores,
+                ],
+                axis=1,
+            ).astype(np.float32)
             indices = sv.box_non_max_suppression(nms_values, self.iou_thres)
 
             return sv.Detections(
                 xyxy=boxes_xyxy[indices],
                 confidence=max_scores[indices],
-                class_id=class_ids[indices]
+                class_id=class_ids[indices],
             )
 
         except Exception as e:
             logger.error(f"YOLO postprocessing failed: {e}")
             raise PostprocessError(
                 "YOLO postprocessing failed",
-                context={"output_shape": output.shape, "error": str(e)}
+                context={"output_shape": output.shape, "error": str(e)},
             ) from e
 
     def predict(self, image: np.ndarray) -> sv.Detections:
@@ -206,8 +206,7 @@ class UltralyticsONNXDetector(BaseDetector):
         except Exception as e:
             logger.error(f"YOLO inference failed: {e}")
             raise InferenceError(
-                "YOLO inference failed",
-                context={"image_shape": image.shape, "error": str(e)}
+                "YOLO inference failed", context={"image_shape": image.shape, "error": str(e)}
             ) from e
 
     def predict_batch(self, frames: list[np.ndarray]) -> list[sv.Detections]:
@@ -242,17 +241,17 @@ class UltralyticsONNXDetector(BaseDetector):
 
             # Postprocess each frame
             detections_list = [
-                self.postprocess(raw[i], pads[i], orig_shapes[i])
-                for i in range(len(frames))
+                self.postprocess(raw[i], pads[i], orig_shapes[i]) for i in range(len(frames))
             ]
 
-            logger.debug(f"YOLO batch inference: {len(frames)} frames, "
-                        f"{sum(len(d) for d in detections_list)} total detections")
+            logger.debug(
+                f"YOLO batch inference: {len(frames)} frames, "
+                f"{sum(len(d) for d in detections_list)} total detections"
+            )
             return detections_list
 
         except Exception as e:
             logger.error(f"YOLO batch inference failed: {e}")
             raise InferenceError(
-                "YOLO batch inference failed",
-                context={"num_frames": len(frames), "error": str(e)}
+                "YOLO batch inference failed", context={"num_frames": len(frames), "error": str(e)}
             ) from e

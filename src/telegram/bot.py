@@ -7,15 +7,16 @@ No python-telegram-bot library needed — just simple HTTP requests.
 
 import asyncio
 from datetime import datetime
-from loguru import logger
-import requests
 
+import requests
+from loguru import logger
+
+from src.core.database import get_connection
 from src.telegram.config import telegram_config
 from src.telegram.reports import (
     format_daily_report,
     format_weekly_report,
 )
-from src.core.database import get_connection
 
 
 def _is_valid_telegram_url(url: str) -> bool:
@@ -25,7 +26,7 @@ def _is_valid_telegram_url(url: str) -> bool:
     lower = url.lower()
     if any(host in lower for host in ("localhost", "127.0.0.1", "0.0.0.0")):
         return False
-    return lower.startswith("http://") or lower.startswith("https://")
+    return lower.startswith(("http://", "https://"))
 
 
 def start_telegram_bot(ctx, alert_queue):
@@ -87,7 +88,7 @@ def send_to_telegram(message, photo_url=None, buttons=None, retries: int = 3):
         except Exception as e:
             logger.error(f"Failed to send to Telegram (attempt {attempt}/{retries}): {e}")
         if attempt < retries:
-            _time.sleep(min(2 ** attempt, 10))
+            _time.sleep(min(2**attempt, 10))
     return False
 
 
@@ -141,15 +142,19 @@ def telegram_bot_worker(alert_queue):
             try:
                 now = datetime.now()
                 today_key = now.strftime("%Y-%m-%d")
-                if (now.hour == telegram_config.daily_report_hour
-                        and now.minute == telegram_config.daily_report_minute
-                        and _last_daily_date != today_key):
+                if (
+                    now.hour == telegram_config.daily_report_hour
+                    and now.minute == telegram_config.daily_report_minute
+                    and _last_daily_date != today_key
+                ):
                     _last_daily_date = today_key
                     summary = _get_summary_report()
                     text = format_daily_report(summary)
                     from src.telegram.reports import enrich_report_with_shopkeeper_analytics
+
                     text = enrich_report_with_shopkeeper_analytics(
-                        text, telegram_config.report_user_id)
+                        text, telegram_config.report_user_id
+                    )
                     logger.info(f"Sending daily report for {today_key}")
                     send_to_telegram(text)
                     # Sleep a full minute to avoid double-fire on the same match
@@ -165,16 +170,20 @@ def telegram_bot_worker(alert_queue):
             try:
                 now = datetime.now()
                 week_key = now.strftime("%Y-%W")
-                if (now.weekday() == telegram_config.weekly_report_day
-                        and now.hour == telegram_config.daily_report_hour
-                        and now.minute == telegram_config.daily_report_minute + 5
-                        and _last_weekly_date != week_key):
+                if (
+                    now.weekday() == telegram_config.weekly_report_day
+                    and now.hour == telegram_config.daily_report_hour
+                    and now.minute == telegram_config.daily_report_minute + 5
+                    and _last_weekly_date != week_key
+                ):
                     _last_weekly_date = week_key
                     summary = _get_summary_report()
                     text = format_weekly_report(summary)
                     from src.telegram.reports import enrich_report_with_shopkeeper_analytics
+
                     text = enrich_report_with_shopkeeper_analytics(
-                        text, telegram_config.report_user_id)
+                        text, telegram_config.report_user_id
+                    )
                     logger.info(f"Sending weekly report for week {week_key}")
                     send_to_telegram(text)
                     await asyncio.sleep(61)
@@ -203,13 +212,7 @@ def _get_alert_buttons(alert_type):
     """Get inline keyboard buttons based on alert type."""
     buttons = []
 
-    if alert_type == "loitering":
-        row = []
-        if _is_valid_telegram_url(telegram_config.camera_url):
-            row.append({"text": "View Camera", "url": telegram_config.camera_url})
-        row.append({"text": "Dismiss", "callback_data": "dismiss"})
-        buttons.append(row)
-    elif alert_type in ("zone_entry", "zone_exit"):
+    if alert_type == "loitering" or alert_type in ("zone_entry", "zone_exit"):
         row = []
         if _is_valid_telegram_url(telegram_config.camera_url):
             row.append({"text": "View Camera", "url": telegram_config.camera_url})
@@ -237,6 +240,7 @@ def _get_alert_buttons(alert_type):
 # ─────────────────────────────────────────────────────────────────────────────
 # Database helpers for reports
 # ─────────────────────────────────────────────────────────────────────────────
+
 
 def _get_summary_report() -> dict:
     """Get multi-camera summary report from database."""

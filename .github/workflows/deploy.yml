@@ -1,9 +1,15 @@
 name: Deploy
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      confirm_deploy:
+        description: "Only choose yes when a production server is configured"
+        required: true
+        type: choice
+        options:
+          - "no"
+          - "yes"
 
 concurrency:
   group: deploy-production
@@ -11,6 +17,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: ${{ inputs.confirm_deploy == 'yes' && vars.DEPLOY_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     environment:
       name: production
